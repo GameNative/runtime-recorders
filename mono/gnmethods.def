@@ -5,6 +5,7 @@ EXPORTS
 mono_class_get_image
 mono_image_get_filename
 mono_image_get_guid
+mono_image_is_dynamic
 mono_method_get_class
 mono_method_get_token
 mono_profiler_create

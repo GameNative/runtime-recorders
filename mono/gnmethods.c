@@ -36,6 +36,7 @@ MONO_API_IMPORT uint32_t mono_method_get_token (MonoMethod *method);
 MONO_API_IMPORT MonoImage *mono_class_get_image (MonoClass *klass);
 MONO_API_IMPORT const char *mono_image_get_guid (MonoImage *image);
 MONO_API_IMPORT const char *mono_image_get_filename (MonoImage *image);
+MONO_API_IMPORT int mono_image_is_dynamic (MonoImage *image);
 
 #define MAX_IMAGES 4096
 #define CHUNK_RECS 16384
@@ -44,7 +45,7 @@ MONO_API_IMPORT const char *mono_image_get_filename (MonoImage *image);
 typedef struct {
 	MonoImage *image;
 	uint64_t id;
-	int valid;  /* the image has an assembly id */
+	int valid;  /* 1: file-backed with a MVID; else -(skip kind) */
 	char *path; /* own copy */
 } Image;
 
@@ -96,6 +97,21 @@ assembly_id (const char *g, uint64_t *id)
 	return 1;
 }
 
+enum { SKIP_NO_METHOD, SKIP_TOKEN, SKIP_NO_CLASS, SKIP_NO_IMAGE, SKIP_DYNAMIC, SKIP_NO_GUID, SKIP_NO_PATH, SKIP_FULL, SKIP_KINDS };
+static const char *const skip_names [SKIP_KINDS] = {
+	"no method", "token not a MethodDef (wrapper or dynamic method)", "no class", "no image",
+	"dynamic image", "image without MVID", "image without file name", "table full"
+};
+static volatile LONG skip_seen [SKIP_KINDS];
+
+/* one stderr line the first time each kind of skip happens */
+static void
+skip (int kind, uint32_t token)
+{
+	if (!InterlockedExchange (&skip_seen [kind], 1))
+		logmsg ("skipping methods: %s (first token 0x%08x)", skip_names [kind], token);
+}
+
 static int
 find_image (MonoImage *image, uint32_t from, uint32_t to)
 {
@@ -114,9 +130,19 @@ image_index (MonoImage *image)
 	int i = find_image (image, 0, n);
 	if (i < 0) {
 		Image im = { image, 0, 0, NULL };
-		im.valid = assembly_id (mono_image_get_guid (image), &im.id);
-		const char *path = mono_image_get_filename (image);
-		im.path = _strdup (path ? path : "");
+		/* only file-backed images: a MVID and a file name */
+		const char *path = NULL;
+		if (mono_image_is_dynamic (image))
+			im.valid = -SKIP_DYNAMIC;
+		else if (!assembly_id (mono_image_get_guid (image), &im.id))
+			im.valid = -SKIP_NO_GUID;
+		else if (!(path = mono_image_get_filename (image)) || !path [0] || strnlen (path, 32768) >= 32768)
+			im.valid = -SKIP_NO_PATH;
+		else
+			im.valid = 1;
+		im.path = _strdup (im.valid == 1 ? path : "");
+		if (!im.path)
+			return -1;
 		EnterCriticalSection (&P.mutex);
 		i = find_image (image, n, P.nimages);
 		if (i < 0 && P.nimages < MAX_IMAGES) {
@@ -139,12 +165,34 @@ jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
 {
 	if (P.stopped)
 		return;
-	uint32_t token = mono_method_get_token (method);
-	if ((token >> 24) != 0x06)
-		return; /* wrappers */
-	int image = image_index (mono_class_get_image (mono_method_get_class (method)));
-	if (image < 0)
+	if (!method) {
+		skip (SKIP_NO_METHOD, 0);
 		return;
+	}
+	uint32_t token = mono_method_get_token (method);
+	if ((token >> 24) != 0x06 || !(token & 0xffffff)) {
+		skip (SKIP_TOKEN, token);
+		return;
+	}
+	MonoClass *klass = mono_method_get_class (method);
+	if (!klass) {
+		skip (SKIP_NO_CLASS, token);
+		return;
+	}
+	MonoImage *img = mono_class_get_image (klass);
+	if (!img) {
+		skip (SKIP_NO_IMAGE, token);
+		return;
+	}
+	int image = image_index (img);
+	if (image < 0) {
+		skip (SKIP_FULL, token);
+		return;
+	}
+	if (P.images [image].valid != 1) {
+		skip (-P.images [image].valid, token);
+		return;
+	}
 	Entry *fresh = NULL;
 	for (;;) {
 		EnterCriticalSection (&P.mutex);
@@ -216,7 +264,7 @@ map_write (const char *why)
 	Buf b = { 0 };
 	for (uint32_t i = P.written_images; i < nimages; ++i) {
 		Image *im = &P.images [i];
-		if (!im->valid)
+		if (im->valid != 1)
 			continue;
 		put_entry (&b, 0xffffffff);
 		put (&b, &im->id, 8);
@@ -230,7 +278,7 @@ map_write (const char *why)
 	uint32_t score = 1;
 	for (uint32_t i = P.written_entries; i < n; ++i) {
 		Entry e = P.chunks [i / CHUNK_RECS][i % CHUNK_RECS];
-		if (!P.images [e.image].valid)
+		if (P.images [e.image].valid != 1)
 			continue;
 		put_entry (&b, 0xffffffdc);
 		put (&b, hdr, 8);
