@@ -31,25 +31,4 @@ size_t strlen(const char *s) {
     while (*p) p++;
     return (size_t)(p - s);
 }
-// Heap sort: O(n log n), no recursion, no allocation.
-void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
-    unsigned char *b = (unsigned char *)base;
-    auto swap = [&](size_t i, size_t j) {
-        unsigned char *x = b + i * size, *y = b + j * size;
-        for (size_t k = 0; k < size; k++) { unsigned char t = x[k]; x[k] = y[k]; y[k] = t; }
-    };
-    auto sift = [&](size_t root, size_t end) {
-        for (;;) {
-            size_t child = 2 * root + 1;
-            if (child >= end) return;
-            if (child + 1 < end && cmp(b + child * size, b + (child + 1) * size) < 0) child++;
-            if (cmp(b + root * size, b + child * size) >= 0) return;
-            swap(root, child);
-            root = child;
-        }
-    };
-    if (n < 2) return;
-    for (size_t i = n / 2; i-- > 0;) sift(i, n);
-    for (size_t end = n - 1; end > 0; end--) { swap(0, end); sift(0, end); }
-}
 }

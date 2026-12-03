@@ -1,4 +1,4 @@
-// Host unit test: one assembly and one method must produce exactly these bytes.
+// Host unit test of the record encoding.
 #include "../src/writer.h"
 #include <stdio.h>
 #include <string.h>
@@ -15,15 +15,14 @@ static const uint8_t expected[68] = {
 
 int main() {
     uint8_t mvid[16] = {0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11, 9,9,9,9,9,9,9,9};
-    GnAssembly a = {gn_assembly_id(mvid), "C:\\G\\A.dll"};
-    GnMethod m = {0, 0x06000001, 3};
+    uint64_t id = gn_assembly_id(mvid);
     uint8_t buf[256];
-    size_t want = gn_output_size(&a, 1, 1);
-    size_t got = gn_build_output(buf, &a, 1, &m, 1);
-    if (want != sizeof expected || got != want || memcmp(buf, expected, got) != 0) {
-        printf("FAIL size=%zu built=%zu\n", want, got);
-        return 1;
-    }
+    if (gn_assembly_record_size("C:\\G\\A.dll") + kGnMethodRecordSize != sizeof expected) { printf("FAIL size\n"); return 1; }
+    uint8_t *p = gn_put_assembly(buf, id, "C:\\G\\A.dll");
+    p = gn_put_method(p, id, 0x06000001, 3);
+    if ((size_t)(p - buf) != sizeof expected || memcmp(buf, expected, sizeof expected) != 0) { printf("FAIL bytes\n"); return 1; }
+    for (int n = 0; n < 8; n++)
+        if (gn_assembly_record_size(&"abcdefgh"[n]) % 4) { printf("FAIL alignment\n"); return 1; }
     uint8_t ff[16]; memset(ff, 0xff, 16);
     if (gn_assembly_id(ff) != 0xfffffffffffffffeull) { printf("FAIL reserved id\n"); return 1; }
     printf("writer_test OK\n");

@@ -14,7 +14,7 @@ trap 'rm -rf "$obj"' EXIT
 c++ -std=c++17 -O1 -Wall tests/writer_test.cpp src/writer.cpp -o "$obj/writer_test"
 "$obj/writer_test"
 
-# No C runtime: src/mini_crt.cpp supplies memcpy/memset/strlen/qsort and DllMain is the entry point,
+# No C runtime: src/mini_crt.cpp supplies memcpy/memset/strlen and DllMain is the entry point,
 # so the only import is KERNEL32. Exports (src/gn-clr-recorder.def): DllGetClassObject, DllCanUnloadNow.
 FLAGS=(-std=c++17 -O2 -Ithird_party/dotnet-runtime -Isrc -fno-exceptions -fno-rtti
        -fno-asynchronous-unwind-tables -fno-stack-protector -ffile-prefix-map="$here"=.

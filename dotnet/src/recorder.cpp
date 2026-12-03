@@ -43,21 +43,22 @@ struct FuncEntry {           // 24 bytes; fid 0 = empty
     UINT_PTR fid;
     UINT32 token;
     UINT16 module;
-    UINT16 pad;
+    UINT16 queued;           // in g_queue
     UINT32 score;            // compile score + samples, saturating
-    UINT32 pad2;
+    UINT32 written;          // score in the last record written
 };
 struct ModEntry {
     ModuleID id;
     UINT64 asmId;
     char *path;              // UTF-8, HeapAlloc; null if the module has no file
+    BOOL written;            // load record: 0 not written, 2 in the current batch, 1 written
 };
 
 static FuncEntry g_funcs[kTableSize];
 static ModEntry g_mods[kMaxModules];
-static UINT32 g_nFuncs, g_nMods;
+static UINT32 g_queue[kMaxMethods];   // slots whose score is not written yet
+static UINT32 g_nFuncs, g_nMods, g_nQueue;
 static CRITICAL_SECTION g_lock;
-static volatile LONG g_dirty;
 static ICorProfilerInfo *g_info;
 static ICorProfilerInfo2 *g_info2;
 static HANDLE g_stopEvent, g_flushThread, g_sampleThread, g_mainThread;
@@ -68,6 +69,10 @@ static volatile LONG g_jitEvents, g_recompiledSeen, g_recompiledHadCode, g_dropp
 
 static wchar_t g_outDir[MAX_PATH];
 static wchar_t g_outFile[MAX_PATH];     // empty until the first flush sets the name
+static HANDLE g_file = INVALID_HANDLE_VALUE;
+static UINT64 g_fileSize, g_recordsWritten;
+static BOOL g_writeFailed;
+static const UINT64 kMaxFileSize = 16u * 1024 * 1024;
 static BOOL g_outIsFile;
 static wchar_t g_exeName[MAX_PATH];
 static ULONGLONG g_startFiletime;
@@ -86,7 +91,6 @@ static FuncEntry *findSlot(UINT_PTR fid) {
 }
 
 static void *heapAlloc(SIZE_T n) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n); }
-static void heapFree(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
 
 static char *toUtf8(const wchar_t *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -155,8 +159,11 @@ static void addScore(UINT_PTR fid, UINT32 module, UINT32 token, UINT32 score, BO
     }
     UINT64 s = isMax ? (e->score > score ? e->score : score) : (UINT64)e->score + score;
     e->score = s > 0xffffffffu ? 0xffffffffu : (UINT32)s;
+    if (e->score != e->written && !e->queued) {
+        e->queued = 1;
+        g_queue[g_nQueue++] = (UINT32)(e - g_funcs);
+    }
     LeaveCriticalSection(&g_lock);
-    g_dirty = 1;
 }
 
 static BOOL lookupFid(UINT_PTR fid) {
@@ -176,13 +183,6 @@ static void recordFunction(FunctionID fid, UINT32 score, BOOL isMax) {
 }
 
 // ---- output ------------------------------------------------------------------------------------
-
-static int cmpMethod(const void *a, const void *b) {
-    const GnMethod *x = (const GnMethod *)a, *y = (const GnMethod *)b;
-    if (x->assembly != y->assembly) return x->assembly < y->assembly ? -1 : 1;
-    if (x->token != y->token) return x->token < y->token ? -1 : 1;
-    return 0;
-}
 
 static void appendW(wchar_t *dst, const wchar_t *src) { lstrcatW(dst, src); }
 
@@ -217,16 +217,15 @@ static char *putStat(char *p, const char *name, UINT64 v) {
 }
 
 // Opt-in (GN_CLR_RECORDER_STATS=1) counters, written to <output file>.log.
-// functions - records = FunctionIDs merged into one (MVID, token) record (generic instantiations).
-static void writeStats(UINT32 functions, UINT32 records, UINT32 recompiled) {
+static void writeStats() {
     if (!g_outFile[0]) return;
     wchar_t path[MAX_PATH + 8];
     lstrcpynW(path, g_outFile, MAX_PATH);
     appendW(path, L".log");
     char buf[512], *p = buf;
-    p = putStat(p, "functions", functions);
-    p = putStat(p, "records", records);
-    p = putStat(p, "records_recompiled", recompiled);
+    p = putStat(p, "functions", g_nFuncs);
+    p = putStat(p, "method_records", g_recordsWritten);
+    p = putStat(p, "bytes", g_fileSize);
     p = putStat(p, "modules", g_nMods);
     p = putStat(p, "jit_events", (UINT64)g_jitEvents);
     p = putStat(p, "recompiled_seen", (UINT64)g_recompiledSeen);
@@ -247,87 +246,83 @@ static void makeDirs(const wchar_t *dir) {
     CreateDirectoryW(buf, NULL);
 }
 
-// Snapshot under the lock, build and write outside it. fromExit: only try the lock (process exit).
+static BOOL openOutput() {
+    if (g_outIsFile) {
+        wchar_t dir[MAX_PATH];
+        lstrcpynW(dir, g_outDir, MAX_PATH);
+        wchar_t *slash = NULL;
+        for (wchar_t *q = dir; *q; q++) if (*q == L'\\') slash = q;
+        if (slash) { *slash = 0; makeDirs(dir); }
+        lstrcpynW(g_outFile, g_outDir, MAX_PATH);
+    } else {
+        if (lstrlenW(g_outDir) + lstrlenW(g_exeName) + 64 >= MAX_PATH) return FALSE;
+        wchar_t dec[24];
+        u64ToDec(g_startFiletime, dec);
+        makeDirs(g_outDir);
+        lstrcpynW(g_outFile, g_outDir, MAX_PATH);
+        appendW(g_outFile, L"\\"); appendW(g_outFile, g_exeName); appendW(g_outFile, L".");
+        appendW(g_outFile, dec); appendW(g_outFile, L".gnm");
+    }
+    g_file = CreateFileW(g_outFile, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+    return g_file != INVALID_HANDLE_VALUE;
+}
+
+// Appends the records that are new since the last call: load records for modules not written yet,
+// then one record per queued method. The lock is held only to copy the queue tail.
+// fromExit: only try the lock (process exit).
 static void flush(BOOL fromExit) {
-    if (!g_dirty || !g_active) return;
+    if (!g_active || g_writeFailed || !g_nQueue) return;
     if (fromExit) {
         if (!TryEnterCriticalSection(&g_lock)) return;   // a killed thread may hold it
     } else {
         EnterCriticalSection(&g_lock);
     }
-    g_dirty = 0;
-    UINT32 nMods = g_nMods, n = 0;
-    GnMethod *methods = (GnMethod *)heapAlloc(sizeof(GnMethod) * (g_nFuncs + 1));
-    if (!methods) { LeaveCriticalSection(&g_lock); return; }
-    for (UINT32 i = 0; i < kTableSize && n < g_nFuncs; i++) {
-        const FuncEntry &e = g_funcs[i];
-        if (e.fid && e.score) { methods[n].assembly = e.module; methods[n].token = e.token; methods[n].count = e.score; n++; }
-    }
-    LeaveCriticalSection(&g_lock);   // module entries are append-only, safe to read below nMods
-
-    // Merge instantiations of one (module, token): largest count wins.
-    qsort(methods, n, sizeof(GnMethod), cmpMethod);
-    UINT32 m = 0;
+    UINT32 n = g_nQueue;
+    SIZE_T size = (SIZE_T)n * kGnMethodRecordSize;
     for (UINT32 i = 0; i < n; i++) {
-        if (m && methods[m - 1].assembly == methods[i].assembly && methods[m - 1].token == methods[i].token) {
-            if (methods[i].count > methods[m - 1].count) methods[m - 1].count = methods[i].count;
-        } else {
-            methods[m++] = methods[i];
-        }
+        ModEntry &mod = g_mods[g_funcs[g_queue[i]].module];
+        if (!mod.written) { mod.written = 2; size += gn_assembly_record_size(mod.path ? mod.path : ""); }
     }
-    // Compact to the modules methods use.
-    UINT32 *remap = (UINT32 *)heapAlloc(sizeof(UINT32) * (nMods + 1));
-    GnAssembly *asms = (GnAssembly *)heapAlloc(sizeof(GnAssembly) * (nMods + 1));
-    if (!remap || !asms || !m) { heapFree(remap); heapFree(asms); heapFree(methods); return; }
-    UINT32 nAsms = 0;
-    for (UINT32 i = 0; i < nMods; i++) remap[i] = UINT32_MAX;
-    for (UINT32 i = 0; i < m; i++) {
-        UINT32 mod = methods[i].assembly;
-        if (remap[mod] == UINT32_MAX) {
-            remap[mod] = nAsms;
-            asms[nAsms].id = g_mods[mod].asmId;
-            asms[nAsms].pathUtf8 = g_mods[mod].path ? g_mods[mod].path : "";
-            nAsms++;
+    uint8_t *buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!buf) {
+        for (UINT32 i = 0; i < n; i++) {
+            ModEntry &mod = g_mods[g_funcs[g_queue[i]].module];
+            if (mod.written == 2) mod.written = 0;
         }
-        methods[i].assembly = remap[mod];
+        LeaveCriticalSection(&g_lock);
+        return;
     }
+    uint8_t *p = buf;
+    for (UINT32 i = 0; i < n; i++) {
+        ModEntry &mod = g_mods[g_funcs[g_queue[i]].module];
+        if (mod.written == 2) { p = gn_put_assembly(p, mod.asmId, mod.path ? mod.path : ""); mod.written = 1; }
+    }
+    for (UINT32 i = 0; i < n; i++) {
+        FuncEntry &e = g_funcs[g_queue[i]];
+        p = gn_put_method(p, g_mods[e.module].asmId, e.token, e.score);
+        e.written = e.score;
+        e.queued = 0;
+    }
+    g_nQueue = 0;
+    LeaveCriticalSection(&g_lock);
 
-    if (!g_outFile[0]) {
-        if (g_outIsFile) {
-            wchar_t dir[MAX_PATH];
-            lstrcpynW(dir, g_outDir, MAX_PATH);
-            wchar_t *slash = NULL;
-            for (wchar_t *q = dir; *q; q++) if (*q == L'\\') slash = q;
-            if (slash) { *slash = 0; makeDirs(dir); }
-            lstrcpynW(g_outFile, g_outDir, MAX_PATH);
+    if (g_file == INVALID_HANDLE_VALUE && !openOutput()) g_writeFailed = TRUE;
+    if (!g_writeFailed && g_fileSize + size <= kMaxFileSize) {
+        DWORD wrote = 0;
+        if (!WriteFile(g_file, buf, (DWORD)size, &wrote, NULL) || wrote != size) {
+            g_writeFailed = TRUE;   // a partial record may end the file; stop appending after it
         } else {
-            wchar_t dec[24];
-            u64ToDec(g_startFiletime, dec);
-            makeDirs(g_outDir);
-            lstrcpynW(g_outFile, g_outDir, MAX_PATH);
-            if (lstrlenW(g_outFile) + lstrlenW(g_exeName) + 64 < MAX_PATH) {
-                appendW(g_outFile, L"\\"); appendW(g_outFile, g_exeName); appendW(g_outFile, L".");
-                appendW(g_outFile, dec); appendW(g_outFile, L".gnm");
-            } else {
-                g_outFile[0] = 0;
-            }
+            g_fileSize += size;
+            g_recordsWritten += n;
         }
+        if (GetEnvironmentVariableW(L"GN_CLR_RECORDER_STATS", NULL, 0)) writeStats();
     }
-    size_t size = gn_output_size(asms, nAsms, m);
-    uint8_t *buf = size <= 16u * 1024 * 1024 ? (uint8_t *)heapAlloc(size) : NULL;
-    if (buf && g_outFile[0]) {
-        gn_build_output(buf, asms, nAsms, methods, m);
-        writeFileAtomic(g_outFile, buf, (DWORD)size);
-        if (GetEnvironmentVariableW(L"GN_CLR_RECORDER_STATS", NULL, 0)) {
-            UINT32 recompiled = 0;
-            for (UINT32 i = 0; i < m; i++) recompiled += methods[i].count > kScoreCompiled;
-            writeStats(n, m, recompiled);
-        }
-    }
-    heapFree(buf); heapFree(remap); heapFree(asms); heapFree(methods);
+    HeapFree(GetProcessHeap(), 0, buf);
 }
 
 static DWORD WINAPI flushThread(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     while (WaitForSingleObject(g_stopEvent, kFlushMs) == WAIT_TIMEOUT) flush(FALSE);
     return 0;
 }
@@ -438,9 +433,9 @@ public:
         if (g_stopEvent) SetEvent(g_stopEvent);
         if (g_flushThread) WaitForSingleObject(g_flushThread, 5000);
         if (g_sampleThread) WaitForSingleObject(g_sampleThread, 5000);
-        g_dirty = 1;
         flush(FALSE);
         g_active = 0;
+        if (g_file != INVALID_HANDLE_VALUE) { CloseHandle(g_file); g_file = INVALID_HANDLE_VALUE; }
         return S_OK;
     }
 };
