@@ -6,17 +6,13 @@
  * MethodDef token, score 1) per compiled method. Generic instances share their definition's token.
  * All runtime calls happen in the jit_done callback, on the compiling thread: it reads the method token
  * and, the first time an image is seen, copies the image's id and path. The writer thread (every interval,
- * default 60 s, below normal priority) and the runtime-shutdown write use only this file's own tables and
- * append what is new since the last write: load records for new images, then the new method records in
- * arrival order (duplicates possible). The writer thread never attaches to the runtime.
- * Only exported Mono embedding API functions are called (declared below).
+ * default 60 s, below normal priority, 64 KB stack) and the runtime-shutdown write use only this file's
+ * own tables and append what is new since the last write.
+ * No C runtime: KERNEL32 and the Mono embedding API only. Tables live in reserved regions, committed as
+ * they grow; nothing is freed or moved.
  * Licensed under the MIT license.
  */
 #include <windows.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-#include <stdarg.h>
 #include <stdint.h>
 
 typedef struct _MonoProfiler MonoProfiler;
@@ -38,15 +34,19 @@ MONO_API_IMPORT const char *mono_image_get_guid (MonoImage *image);
 MONO_API_IMPORT const char *mono_image_get_filename (MonoImage *image);
 MONO_API_IMPORT int mono_image_is_dynamic (MonoImage *image);
 
-#define MAX_IMAGES 4096
-#define CHUNK_RECS 16384
-#define MAX_CHUNKS 4096 /* 64M records */
+#define MAX_IMAGES 2048
+#define MAX_PATH_BYTES 1024              /* longer paths: the image is skipped */
+#define PATHS_BYTES ((SIZE_T)MAX_IMAGES * MAX_PATH_BYTES)
+#define MAX_ENTRIES (32u << 20)          /* 256 MB reserved, committed in COMMIT_STEP pieces */
+#define COMMIT_STEP (64u << 10)
+#define OUT_BUF 65536
 
 typedef struct {
 	MonoImage *image;
 	uint64_t id;
-	int valid;  /* 1: file-backed with a MVID; else -(skip kind) */
-	char *path; /* own copy */
+	int32_t valid;  /* 1: file-backed with a MVID; else -(skip kind) */
+	uint32_t path_len;
+	char *path;     /* in the paths region */
 } Image;
 
 typedef struct {
@@ -54,116 +54,208 @@ typedef struct {
 	uint32_t token;
 } Entry;
 
-struct _MonoProfiler {
-	char *outdir, *name;
-	int interval;
-	volatile int stopped;
-	CRITICAL_SECTION mutex;       /* guards the counts and table appends */
-	CRITICAL_SECTION write_mutex; /* one file write at a time */
-	Image images [MAX_IMAGES];    /* entries below nimages never change */
+static struct {
+	char name [MAX_PATH * 2];
+	DWORD interval_ms;
+	volatile LONG stopped;
+	SRWLOCK lock;                  /* appends to images and entries */
+	SRWLOCK write_lock;            /* one file write at a time */
+	Image images [MAX_IMAGES];     /* entries below nimages never change */
 	volatile uint32_t nimages;
-	Entry *chunks [MAX_CHUNKS];   /* chunks never move; entries below nentries never change */
+	char *paths;                   /* MAX_IMAGES * MAX_PATH_BYTES, committed per image */
+	Entry *entries;                /* MAX_ENTRIES reserved, committed up to committed_bytes */
+	uint64_t committed_bytes;
 	volatile uint32_t nentries;
-	uint32_t written_images, written_entries; /* already in the file (write_mutex) */
-	int failed;                               /* a write failed: stop appending */
-};
+	uint32_t written_images, written_entries;
+	HANDLE file;
+	int failed;
+	uint8_t out [OUT_BUF];
+	uint32_t out_len;
+} G;
 
-static MonoProfiler P;
+/* the compiler may emit these for copies and zeroing */
+void *
+memcpy (void *d, const void *s, size_t n)
+{
+	uint8_t *dd = d;
+	const uint8_t *ss = s;
+	while (n--)
+		*dd++ = *ss++;
+	return d;
+}
+
+void *
+memset (void *d, int c, size_t n)
+{
+	uint8_t *dd = d;
+	while (n--)
+		*dd++ = (uint8_t)c;
+	return d;
+}
+
+BOOL WINAPI
+DllEntry (HINSTANCE h, DWORD reason, LPVOID reserved)
+{
+	return TRUE;
+}
+
+static size_t
+str_len (const char *s, size_t max)
+{
+	size_t n = 0;
+	while (n < max && s [n])
+		n ++;
+	return n;
+}
+
+/* appends s to buf of size cap at *pos */
+static void
+str_add (char *buf, size_t cap, size_t *pos, const char *s)
+{
+	while (*s && *pos + 1 < cap)
+		buf [(*pos) ++] = *s ++;
+	buf [*pos] = 0;
+}
 
 static void
-logmsg (const char *fmt, ...)
+u64_add (char *buf, size_t cap, size_t *pos, uint64_t v, uint32_t base)
 {
-	char buf [1024];
-	int n = snprintf (buf, sizeof (buf), "gnmethods | ");
-	va_list ap;
-	va_start (ap, fmt);
-	vsnprintf (buf + n, sizeof (buf) - n, fmt, ap);
-	va_end (ap);
-	fprintf (stderr, "%s\n", buf);
-	fflush (stderr);
-	OutputDebugStringA (buf);
+	char t [24];
+	int n = 0;
+	do {
+		uint32_t d = (uint32_t)(v % base);
+		t [n ++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+		v /= base;
+	} while (v);
+	while (n && *pos + 1 < cap)
+		buf [(*pos) ++] = t [-- n];
+	buf [*pos] = 0;
+}
+
+static __attribute__ ((noinline)) void
+note (const char *a, const char *b, uint32_t token)
+{
+	char line [256];
+	size_t p = 0;
+	str_add (line, sizeof (line), &p, "gnmethods | ");
+	str_add (line, sizeof (line), &p, a);
+	str_add (line, sizeof (line), &p, b);
+	if (token) {
+		str_add (line, sizeof (line), &p, " 0x");
+		u64_add (line, sizeof (line), &p, token, 16);
+	}
+	OutputDebugStringA (line);
+}
+
+enum { SKIP_NO_METHOD = 1, SKIP_TOKEN, SKIP_NO_CLASS, SKIP_NO_IMAGE, SKIP_DYNAMIC, SKIP_NO_GUID, SKIP_NO_PATH, SKIP_FULL, SKIP_KINDS };
+static const char skip_names [SKIP_KINDS][56] = {
+	"", "no method", "token not a MethodDef (wrapper or dynamic method)", "no class", "no image",
+	"dynamic image", "image without MVID", "image without usable file name", "table full"
+};
+static volatile LONG skip_seen [SKIP_KINDS];
+
+/* one debug line the first time each kind of skip happens */
+static __attribute__ ((noinline)) void
+skip (int kind, uint32_t token)
+{
+	if (kind > 0 && kind < SKIP_KINDS && !InterlockedExchange (&skip_seen [kind], 1))
+		note ("skipping methods: ", skip_names [kind], token);
+}
+
+static int
+hexval (char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
 }
 
 /* assembly id: first 8 bytes of the MVID in GUID byte order, little-endian u64 */
 static int
 assembly_id (const char *g, uint64_t *id)
 {
-	unsigned int d1, d2, d3;
-	if (!g || sscanf (g, "%8x-%4x-%4x", &d1, &d2, &d3) != 3)
+	/* "XXXXXXXX-XXXX-XXXX-...": Data1, Data2, Data3 little endian -> d1 | d2 << 32 | d3 << 48 */
+	static const int start [3] = { 0, 9, 14 }, len [3] = { 8, 4, 4 };
+	uint64_t part [3];
+	if (!g || str_len (g, 19) < 19 || g [8] != '-' || g [13] != '-' || g [18] != '-')
 		return 0;
-	*id = (uint64_t)d1 | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
+	for (int k = 0; k < 3; ++k) {
+		part [k] = 0;
+		for (int i = 0; i < len [k]; ++i) {
+			int v = hexval (g [start [k] + i]);
+			if (v < 0)
+				return 0;
+			part [k] = part [k] << 4 | (uint64_t)v;
+		}
+	}
+	*id = part [0] | part [1] << 32 | part [2] << 48;
 	if (*id == UINT64_MAX)
 		*id = UINT64_MAX - 1;
 	return 1;
-}
-
-enum { SKIP_NO_METHOD, SKIP_TOKEN, SKIP_NO_CLASS, SKIP_NO_IMAGE, SKIP_DYNAMIC, SKIP_NO_GUID, SKIP_NO_PATH, SKIP_FULL, SKIP_KINDS };
-static const char *const skip_names [SKIP_KINDS] = {
-	"no method", "token not a MethodDef (wrapper or dynamic method)", "no class", "no image",
-	"dynamic image", "image without MVID", "image without file name", "table full"
-};
-static volatile LONG skip_seen [SKIP_KINDS];
-
-/* one stderr line the first time each kind of skip happens */
-static void
-skip (int kind, uint32_t token)
-{
-	if (!InterlockedExchange (&skip_seen [kind], 1))
-		logmsg ("skipping methods: %s (first token 0x%08x)", skip_names [kind], token);
 }
 
 static int
 find_image (MonoImage *image, uint32_t from, uint32_t to)
 {
 	for (uint32_t i = from; i < to; ++i)
-		if (P.images [i].image == image)
+		if (G.images [i].image == image)
 			return (int)i;
 	return -1;
 }
 
-/* image index; the first sighting copies the id and path (runtime calls outside the mutex) */
-static int
+/* image index; the first sighting copies the id and path */
+static __attribute__ ((noinline)) int
 image_index (MonoImage *image)
 {
-	uint32_t n = P.nimages;
+	uint32_t n = G.nimages;
 	MemoryBarrier ();
 	int i = find_image (image, 0, n);
-	if (i < 0) {
-		Image im = { image, 0, 0, NULL };
-		/* only file-backed images: a MVID and a file name */
-		const char *path = NULL;
-		if (mono_image_is_dynamic (image))
-			im.valid = -SKIP_DYNAMIC;
-		else if (!assembly_id (mono_image_get_guid (image), &im.id))
-			im.valid = -SKIP_NO_GUID;
-		else if (!(path = mono_image_get_filename (image)) || !path [0] || strnlen (path, 32768) >= 32768)
-			im.valid = -SKIP_NO_PATH;
-		else
-			im.valid = 1;
-		im.path = _strdup (im.valid == 1 ? path : "");
-		if (!im.path)
-			return -1;
-		EnterCriticalSection (&P.mutex);
-		i = find_image (image, n, P.nimages);
-		if (i < 0 && P.nimages < MAX_IMAGES) {
-			i = (int)P.nimages;
-			P.images [i] = im;
-			im.path = NULL;
-			MemoryBarrier ();
-			P.nimages = i + 1;
+	if (i >= 0)
+		return i;
+	int32_t valid = 1;
+	uint64_t id = 0;
+	const char *path = NULL;
+	size_t plen = 0;
+	if (mono_image_is_dynamic (image))
+		valid = -SKIP_DYNAMIC;
+	else if (!assembly_id (mono_image_get_guid (image), &id))
+		valid = -SKIP_NO_GUID;
+	else if (!(path = mono_image_get_filename (image)) || !(plen = str_len (path, MAX_PATH_BYTES)) || plen >= MAX_PATH_BYTES)
+		valid = -SKIP_NO_PATH;
+	AcquireSRWLockExclusive (&G.lock);
+	i = find_image (image, n, G.nimages);
+	if (i < 0 && G.nimages < MAX_IMAGES) {
+		Image *im = &G.images [G.nimages];
+		im->image = image;
+		im->id = id;
+		im->valid = valid;
+		im->path = G.paths + (SIZE_T)G.nimages * MAX_PATH_BYTES;
+		im->path_len = 0;
+		if (valid == 1) {
+			if (VirtualAlloc (im->path, MAX_PATH_BYTES, MEM_COMMIT, PAGE_READWRITE)) {
+				memcpy (im->path, path, plen);
+				im->path [plen] = 0;
+				im->path_len = (uint32_t)plen;
+			} else {
+				im->valid = -SKIP_FULL;
+			}
 		}
-		LeaveCriticalSection (&P.mutex);
-		free (im.path);
-		if (i < 0)
-			return -1;
+		i = (int)G.nimages;
+		MemoryBarrier ();
+		G.nimages = G.nimages + 1;
 	}
+	ReleaseSRWLockExclusive (&G.lock);
 	return i;
 }
 
 static void
 jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
 {
-	if (P.stopped)
+	if (G.stopped)
 		return;
 	if (!method) {
 		skip (SKIP_NO_METHOD, 0);
@@ -189,130 +281,122 @@ jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
 		skip (SKIP_FULL, token);
 		return;
 	}
-	if (P.images [image].valid != 1) {
-		skip (-P.images [image].valid, token);
+	if (G.images [image].valid != 1) {
+		skip (-G.images [image].valid, token);
 		return;
 	}
-	Entry *fresh = NULL;
-	for (;;) {
-		EnterCriticalSection (&P.mutex);
-		uint32_t n = P.nentries, c = n / CHUNK_RECS;
-		if (c >= MAX_CHUNKS) {
-			LeaveCriticalSection (&P.mutex);
-			break;
-		}
-		if (!P.chunks [c] && fresh) {
-			P.chunks [c] = fresh;
-			fresh = NULL;
-		}
-		if (P.chunks [c]) {
-			Entry *e = &P.chunks [c][n % CHUNK_RECS];
-			e->image = (uint32_t)image;
-			e->token = token;
-			MemoryBarrier ();
-			P.nentries = n + 1;
-			LeaveCriticalSection (&P.mutex);
-			break;
-		}
-		LeaveCriticalSection (&P.mutex);
-		/* a new chunk once per CHUNK_RECS methods, allocated outside the mutex */
-		fresh = malloc (CHUNK_RECS * sizeof (Entry));
-		if (!fresh)
-			return;
+	AcquireSRWLockExclusive (&G.lock);
+	uint32_t n = G.nentries;
+	uint64_t need = (uint64_t)(n + 1) * sizeof (Entry);
+	if (n < MAX_ENTRIES && need > G.committed_bytes) {
+		/* once per COMMIT_STEP bytes of entries */
+		if (VirtualAlloc ((uint8_t *)G.entries + G.committed_bytes, COMMIT_STEP, MEM_COMMIT, PAGE_READWRITE))
+			G.committed_bytes += COMMIT_STEP;
 	}
-	free (fresh);
+	if (n < MAX_ENTRIES && need <= G.committed_bytes) {
+		G.entries [n].image = (uint32_t)image;
+		G.entries [n].token = token;
+		MemoryBarrier ();
+		G.nentries = n + 1;
+		ReleaseSRWLockExclusive (&G.lock);
+	} else {
+		ReleaseSRWLockExclusive (&G.lock);
+		skip (SKIP_FULL, token);
+	}
 }
 
-typedef struct { uint8_t *data; size_t len, cap; } Buf;
-
 static void
-put (Buf *b, const void *p, size_t n)
+flush_out (void)
 {
-	if (b->len + n > b->cap) {
-		size_t c = b->cap ? b->cap * 2 : 65536;
-		while (c < b->len + n)
-			c *= 2;
-		b->data = realloc (b->data, c);
-		b->cap = c;
-	}
-	memcpy (b->data + b->len, p, n);
-	b->len += n;
+	DWORD done = 0;
+	if (G.out_len && !G.failed && (!WriteFile (G.file, G.out, G.out_len, &done, NULL) || done != G.out_len))
+		G.failed = 1;
+	G.out_len = 0;
 }
 
 static void
-put_entry (Buf *b, uint32_t offset)
+out (const void *p, uint32_t n)
+{
+	const uint8_t *s = p;
+	while (n) {
+		if (G.out_len == OUT_BUF)
+			flush_out ();
+		uint32_t k = OUT_BUF - G.out_len < n ? OUT_BUF - G.out_len : n;
+		memcpy (G.out + G.out_len, s, k);
+		G.out_len += k;
+		s += k;
+		n -= k;
+	}
+}
+
+static void
+out_entry (uint32_t offset)
 {
 	uint64_t f = UINT64_MAX;
-	put (b, &f, 8);
-	put (b, &offset, 4);
+	out (&f, 8);
+	out (&offset, 4);
 }
 
 /* no runtime calls: appends the tail of the tables filled by jit_done */
 static void
-map_write (const char *why)
+map_write (void)
 {
-	EnterCriticalSection (&P.write_mutex);
-	EnterCriticalSection (&P.mutex);
-	uint32_t n = P.nentries, nimages = P.nimages;
-	LeaveCriticalSection (&P.mutex);
-	if (P.failed || (n == P.written_entries && nimages == P.written_images)) {
-		LeaveCriticalSection (&P.write_mutex);
+	static const uint8_t zero [4];
+	static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
+	AcquireSRWLockExclusive (&G.write_lock);
+	AcquireSRWLockShared (&G.lock);
+	uint32_t n = G.nentries, nimages = G.nimages;
+	ReleaseSRWLockShared (&G.lock);
+	if (G.failed || (n == G.written_entries && nimages == G.written_images)) {
+		ReleaseSRWLockExclusive (&G.write_lock);
 		return;
 	}
-
-	/* entries and images below the counts never change, so they are read without the mutex */
-	Buf b = { 0 };
-	for (uint32_t i = P.written_images; i < nimages; ++i) {
-		Image *im = &P.images [i];
+	if (!G.file) {
+		HANDLE f = CreateFileA (G.name, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (f == INVALID_HANDLE_VALUE) {
+			G.failed = 1;
+			note ("could not open ", G.name, 0);
+			ReleaseSRWLockExclusive (&G.write_lock);
+			return;
+		}
+		G.file = f;
+	}
+	/* entries and images below the counts never change */
+	for (uint32_t i = G.written_images; i < nimages; ++i) {
+		Image *im = &G.images [i];
 		if (im->valid != 1)
 			continue;
-		put_entry (&b, 0xffffffff);
-		put (&b, &im->id, 8);
-		put (&b, im->path, strlen (im->path) + 1);
-		while (b.len % 4) {
-			uint8_t z = 0;
-			put (&b, &z, 1);
-		}
+		out_entry (0xffffffff);
+		out (&im->id, 8);
+		out (im->path, im->path_len + 1);
+		/* every record starts at a file offset that is a multiple of 4 */
+		out (zero, (4 - (12 + 8 + im->path_len + 1) % 4) % 4);
 	}
-	static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
 	uint32_t score = 1;
-	for (uint32_t i = P.written_entries; i < n; ++i) {
-		Entry e = P.chunks [i / CHUNK_RECS][i % CHUNK_RECS];
-		if (P.images [e.image].valid != 1)
-			continue;
-		put_entry (&b, 0xffffffdc);
-		put (&b, hdr, 8);
-		put (&b, &P.images [e.image].id, 8);
-		put (&b, &e.token, 4);
-		put (&b, &score, 4);
+	for (uint32_t i = G.written_entries; i < n; ++i) {
+		Entry e = G.entries [i];
+		out_entry (0xffffffdc);
+		out (hdr, 8);
+		out (&G.images [e.image].id, 8);
+		out (&e.token, 4);
+		out (&score, 4);
 	}
-	int ok = 1;
-	if (b.len) {
-		/* record offsets are file offsets: the file always ends on a record boundary (multiple of 4) */
-		FILE *f = fopen (P.name, "ab");
-		ok = f && fwrite (b.data, 1, b.len, f) == b.len;
-		if (f)
-			ok = (fclose (f) == 0) && ok;
-	}
-	if (ok) {
-		logmsg ("appended %u methods, %u images, %zu bytes to '%s' (%s)", n - P.written_entries, nimages - P.written_images, b.len, P.name, why);
-		P.written_entries = n;
-		P.written_images = nimages;
-	} else {
-		P.failed = 1;
-		logmsg ("could not write '%s' (%s): error %lu", P.name, why, (unsigned long)GetLastError ());
-	}
-	free (b.data);
-	LeaveCriticalSection (&P.write_mutex);
+	flush_out ();
+	if (G.failed)
+		note ("could not write ", G.name, 0);
+	G.written_entries = n;
+	G.written_images = nimages;
+	ReleaseSRWLockExclusive (&G.write_lock);
 }
 
 static void
 shutdown_end (MonoProfiler *prof)
 {
-	if (P.stopped)
+	if (InterlockedExchange (&G.stopped, 1))
 		return;
-	P.stopped = 1;
-	map_write ("runtime shutdown");
+	map_write ();
+	if (G.file)
+		CloseHandle (G.file);
 }
 
 static DWORD WINAPI
@@ -320,10 +404,10 @@ writer_thread (void *arg)
 {
 	SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_BELOW_NORMAL);
 	for (;;) {
-		Sleep (P.interval * 1000);
-		if (P.stopped)
+		Sleep (G.interval_ms);
+		if (G.stopped)
 			break;
-		map_write ("interval");
+		map_write ();
 	}
 	return 0;
 }
@@ -331,8 +415,8 @@ writer_thread (void *arg)
 static void
 runtime_initialized (MonoProfiler *prof)
 {
-	if (!CreateThread (NULL, 0, writer_thread, NULL, 0, NULL))
-		logmsg ("could not start the writer thread: error %lu", (unsigned long)GetLastError ());
+	if (!CreateThread (NULL, 64 << 10, writer_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))
+		note ("could not start the writer thread", "", 0);
 }
 
 __declspec(dllexport) void mono_profiler_init_gnmethods (const char *desc);
@@ -340,59 +424,79 @@ __declspec(dllexport) void mono_profiler_init_gnmethods (const char *desc);
 __declspec(dllexport) void
 mono_profiler_init_gnmethods (const char *desc)
 {
-	const char *col = strchr (desc, ':');
-	char *args = _strdup (col ? col + 1 : ".");
-	char *opt = strchr (args, ',');
-	P.interval = 60;
-	while (opt) {
-		*opt++ = 0;
-		char *next = strchr (opt, ',');
-		if (next)
-			*next = 0;
-		if (!strncmp (opt, "interval=", 9))
-			P.interval = atoi (opt + 9);
-		else
-			logmsg ("ignored option '%s' (interval=SEC)", opt);
-		opt = next;
-		if (opt)
-			*opt = ',';
+	/* desc: gnmethods:<dir>[,interval=SEC] */
+	const char *p = desc;
+	while (*p && *p != ':')
+		p ++;
+	if (*p)
+		p ++;
+	char dir [MAX_PATH];
+	size_t dl = 0;
+	while (p [dl] && p [dl] != ',' && dl + 1 < sizeof (dir)) {
+		dir [dl] = p [dl];
+		dl ++;
 	}
-	if (P.interval <= 0)
-		P.interval = 60;
-	P.outdir = args;
-	size_t l = strlen (P.outdir);
-	while (l && (P.outdir [l - 1] == '\\' || P.outdir [l - 1] == '/'))
-		P.outdir [--l] = 0;
-	/* create the output directory and its parents */
-	for (char *s = P.outdir + (l > 3 ? 3 : 0); *s; ++s)
-		if (*s == '\\' || *s == '/') {
-			char c = *s;
-			*s = 0;
-			CreateDirectoryA (P.outdir, NULL);
-			*s = c;
+	dir [dl] = 0;
+	G.interval_ms = 60000;
+	for (const char *o = p + dl; *o; ++o) {
+		static const char key [] = ",interval=";
+		size_t k = 0;
+		while (key [k] && o [k] == key [k])
+			k ++;
+		if (!key [k]) {
+			uint32_t v = 0;
+			for (const char *d = o + k; *d >= '0' && *d <= '9'; ++d)
+				v = v * 10 + (uint32_t)(*d - '0');
+			if (v)
+				G.interval_ms = v * 1000;
 		}
-	CreateDirectoryA (P.outdir, NULL);
+	}
+	while (dl && (dir [dl - 1] == '\\' || dir [dl - 1] == '/'))
+		dir [-- dl] = 0;
+	if (!dl) {
+		dir [0] = '.';
+		dir [1] = 0;
+		dl = 1;
+	}
+	/* create the output directory and its parents */
+	for (size_t i = dl > 3 ? 3 : 0; i < dl; ++i)
+		if (dir [i] == '\\' || dir [i] == '/') {
+			char c = dir [i];
+			dir [i] = 0;
+			CreateDirectoryA (dir, NULL);
+			dir [i] = c;
+		}
+	CreateDirectoryA (dir, NULL);
 
 	/* <exe>.<FILETIME>.gnm: process executable basename, process start time */
 	char exe [MAX_PATH];
 	DWORD el = GetModuleFileNameA (NULL, exe, MAX_PATH);
 	exe [el < MAX_PATH ? el : MAX_PATH - 1] = 0;
-	char *base = strrchr (exe, '\\');
-	if (!base)
-		base = strrchr (exe, '/');
+	const char *base = exe;
+	for (const char *s = exe; *s; ++s)
+		if (*s == '\\' || *s == '/')
+			base = s + 1;
 	FILETIME c, e, k, u;
 	GetProcessTimes (GetCurrentProcess (), &c, &e, &k, &u);
-	uint64_t ft = ((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime;
-	size_t nl = strlen (P.outdir) + strlen (exe) + 40;
-	P.name = malloc (nl);
-	snprintf (P.name, nl, "%s/%s.%llu.gnm", P.outdir, base ? base + 1 : exe, (unsigned long long)ft);
+	size_t pos = 0;
+	str_add (G.name, sizeof (G.name), &pos, dir);
+	str_add (G.name, sizeof (G.name), &pos, "/");
+	str_add (G.name, sizeof (G.name), &pos, base);
+	str_add (G.name, sizeof (G.name), &pos, ".");
+	u64_add (G.name, sizeof (G.name), &pos, ((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime, 10);
+	str_add (G.name, sizeof (G.name), &pos, ".gnm");
 
-	InitializeCriticalSection (&P.mutex);
-	InitializeCriticalSection (&P.write_mutex);
-	P.chunks [0] = malloc (CHUNK_RECS * sizeof (Entry));
-	logmsg ("capturing compiled managed methods to '%s' every %d s", P.name, P.interval);
+	InitializeSRWLock (&G.lock);
+	InitializeSRWLock (&G.write_lock);
+	G.paths = VirtualAlloc (NULL, PATHS_BYTES, MEM_RESERVE, PAGE_NOACCESS);
+	G.entries = VirtualAlloc (NULL, (SIZE_T)MAX_ENTRIES * sizeof (Entry), MEM_RESERVE, PAGE_NOACCESS);
+	if (!G.paths || !G.entries) {
+		note ("could not reserve memory; not recording", "", 0);
+		return;
+	}
+	note ("capturing compiled managed methods to ", G.name, 0);
 
-	MonoProfilerHandle h = mono_profiler_create (&P);
+	MonoProfilerHandle h = mono_profiler_create ((MonoProfiler *)&G);
 	mono_profiler_set_runtime_initialized_callback (h, runtime_initialized);
 	mono_profiler_set_runtime_shutdown_end_callback (h, shutdown_end);
 	mono_profiler_set_jit_done_callback (h, jit_done);
