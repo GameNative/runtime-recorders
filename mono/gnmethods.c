@@ -4,8 +4,10 @@
  *   MONO_PROFILE=gnmethods:<output dir>[,interval=SEC]
  * Output: <output dir>/<exe>.<FILETIME>.gnm, one record per assembly and one record (assembly id,
  * MethodDef token, score 1) per compiled method. Generic instances share their definition's token.
- * Work in the runtime is one jit_done callback per compiled method; the file is written by a separate
- * thread every interval (default 60 s) and at runtime shutdown, to <name>.gnm.tmp and then renamed.
+ * All runtime calls happen in the jit_done callback, on the compiling thread: it reads the method token
+ * and, the first time an image is seen, copies the image's id and path. The writer thread (every interval,
+ * default 60 s) and the runtime-shutdown write use only this file's own tables; the writer thread never
+ * attaches to the runtime. Files are written to <name>.gnm.tmp and then renamed.
  * Only exported Mono embedding API functions are called (declared below).
  * Licensed under the MIT license.
  */
@@ -16,17 +18,11 @@
 #include <stdarg.h>
 #include <stdint.h>
 
-typedef uint8_t guint8;
-typedef uint32_t guint32;
-typedef uint64_t guint64;
-
 typedef struct _MonoProfiler MonoProfiler;
 typedef struct _MonoProfilerDesc *MonoProfilerHandle;
 typedef struct _MonoMethod MonoMethod;
 typedef struct _MonoClass MonoClass;
 typedef struct _MonoImage MonoImage;
-typedef struct _MonoDomain MonoDomain;
-typedef struct _MonoThread MonoThread;
 typedef struct _MonoJitInfo MonoJitInfo;
 
 #define MONO_API_IMPORT __declspec(dllimport)
@@ -34,22 +30,38 @@ MONO_API_IMPORT MonoProfilerHandle mono_profiler_create (MonoProfiler *prof);
 MONO_API_IMPORT void mono_profiler_set_runtime_initialized_callback (MonoProfilerHandle h, void (*cb) (MonoProfiler *));
 MONO_API_IMPORT void mono_profiler_set_runtime_shutdown_end_callback (MonoProfilerHandle h, void (*cb) (MonoProfiler *));
 MONO_API_IMPORT void mono_profiler_set_jit_done_callback (MonoProfilerHandle h, void (*cb) (MonoProfiler *, MonoMethod *, MonoJitInfo *));
-MONO_API_IMPORT MonoDomain *mono_get_root_domain (void);
-MONO_API_IMPORT MonoThread *mono_thread_attach (MonoDomain *domain);
-MONO_API_IMPORT void mono_thread_detach (MonoThread *thread);
 MONO_API_IMPORT MonoClass *mono_method_get_class (MonoMethod *method);
-MONO_API_IMPORT guint32 mono_method_get_token (MonoMethod *method);
+MONO_API_IMPORT uint32_t mono_method_get_token (MonoMethod *method);
 MONO_API_IMPORT MonoImage *mono_class_get_image (MonoClass *klass);
 MONO_API_IMPORT const char *mono_image_get_guid (MonoImage *image);
 MONO_API_IMPORT const char *mono_image_get_filename (MonoImage *image);
+
+#define MAX_IMAGES 4096
+#define CHUNK_RECS 16384
+#define MAX_CHUNKS 4096 /* 64M records */
+
+typedef struct {
+	MonoImage *image;
+	uint64_t id;
+	int valid;  /* the image has an assembly id */
+	char *path; /* own copy */
+} Image;
+
+typedef struct {
+	uint32_t image;
+	uint32_t token;
+} Entry;
 
 struct _MonoProfiler {
 	char *outdir, *name, *tmp;
 	int interval;
 	volatile int stopped;
-	CRITICAL_SECTION mutex, write_mutex;
-	MonoMethod **methods;       /* every jit_done method, in order (duplicates folded at write time) */
-	size_t nmethods, cap;
+	CRITICAL_SECTION mutex;       /* guards the counts and table appends */
+	CRITICAL_SECTION write_mutex; /* one file write at a time */
+	Image images [MAX_IMAGES];    /* entries below nimages never change */
+	volatile uint32_t nimages;
+	Entry *chunks [MAX_CHUNKS];   /* chunks never move; entries below nentries never change */
+	volatile uint32_t nentries;
 };
 
 static MonoProfiler P;
@@ -65,25 +77,102 @@ logmsg (const char *fmt, ...)
 	va_end (ap);
 	fprintf (stderr, "%s\n", buf);
 	fflush (stderr);
-	OutputDebugStringA (buf); /* one call: Wine's debug channel shows only the first string of a sequence */
+	OutputDebugStringA (buf);
 }
 
 /* assembly id: first 8 bytes of the MVID in GUID byte order, little-endian u64 */
 static int
-assembly_id (MonoImage *image, guint64 *id)
+assembly_id (const char *g, uint64_t *id)
 {
-	const char *g = mono_image_get_guid (image);
 	unsigned int d1, d2, d3;
 	if (!g || sscanf (g, "%8x-%4x-%4x", &d1, &d2, &d3) != 3)
 		return 0;
-	/* GUID byte order: Data1, Data2, Data3 little endian -> bytes 0..7 = d1 | d2 << 32 | d3 << 48 */
-	*id = (guint64)d1 | ((guint64)d2 << 32) | ((guint64)d3 << 48);
+	*id = (uint64_t)d1 | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
 	if (*id == UINT64_MAX)
 		*id = UINT64_MAX - 1;
 	return 1;
 }
 
-typedef struct { guint8 *data; size_t len, cap; } Buf;
+static int
+find_image (MonoImage *image, uint32_t from, uint32_t to)
+{
+	for (uint32_t i = from; i < to; ++i)
+		if (P.images [i].image == image)
+			return (int)i;
+	return -1;
+}
+
+/* image index; the first sighting copies the id and path (runtime calls outside the mutex) */
+static int
+image_index (MonoImage *image)
+{
+	uint32_t n = P.nimages;
+	MemoryBarrier ();
+	int i = find_image (image, 0, n);
+	if (i < 0) {
+		Image im = { image, 0, 0, NULL };
+		im.valid = assembly_id (mono_image_get_guid (image), &im.id);
+		const char *path = mono_image_get_filename (image);
+		im.path = _strdup (path ? path : "");
+		EnterCriticalSection (&P.mutex);
+		i = find_image (image, n, P.nimages);
+		if (i < 0 && P.nimages < MAX_IMAGES) {
+			i = (int)P.nimages;
+			P.images [i] = im;
+			im.path = NULL;
+			MemoryBarrier ();
+			P.nimages = i + 1;
+		}
+		LeaveCriticalSection (&P.mutex);
+		free (im.path);
+		if (i < 0)
+			return -1;
+	}
+	return i;
+}
+
+static void
+jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
+{
+	if (P.stopped)
+		return;
+	uint32_t token = mono_method_get_token (method);
+	if ((token >> 24) != 0x06)
+		return; /* wrappers */
+	int image = image_index (mono_class_get_image (mono_method_get_class (method)));
+	if (image < 0)
+		return;
+	Entry *fresh = NULL;
+	for (;;) {
+		EnterCriticalSection (&P.mutex);
+		uint32_t n = P.nentries, c = n / CHUNK_RECS;
+		if (c >= MAX_CHUNKS) {
+			LeaveCriticalSection (&P.mutex);
+			break;
+		}
+		if (!P.chunks [c] && fresh) {
+			P.chunks [c] = fresh;
+			fresh = NULL;
+		}
+		if (P.chunks [c]) {
+			Entry *e = &P.chunks [c][n % CHUNK_RECS];
+			e->image = (uint32_t)image;
+			e->token = token;
+			MemoryBarrier ();
+			P.nentries = n + 1;
+			LeaveCriticalSection (&P.mutex);
+			break;
+		}
+		LeaveCriticalSection (&P.mutex);
+		/* a new chunk once per CHUNK_RECS methods, allocated outside the mutex */
+		fresh = malloc (CHUNK_RECS * sizeof (Entry));
+		if (!fresh)
+			return;
+	}
+	free (fresh);
+}
+
+typedef struct { uint8_t *data; size_t len, cap; } Buf;
 
 static void
 put (Buf *b, const void *p, size_t n)
@@ -100,88 +189,68 @@ put (Buf *b, const void *p, size_t n)
 }
 
 static void
-put_entry (Buf *b, guint32 offset)
+put_entry (Buf *b, uint32_t offset)
 {
-	guint64 f = UINT64_MAX;
+	uint64_t f = UINT64_MAX;
 	put (b, &f, 8);
 	put (b, &offset, 4);
 }
 
-typedef struct { guint64 id; MonoImage *image; } Asm;
-typedef struct { guint64 id; guint32 token; } Rec;
-
 static int
-cmp_rec (const void *a, const void *b)
+cmp_entry (const void *a, const void *b)
 {
-	const Rec *x = a, *y = b;
-	if (x->id != y->id)
-		return x->id < y->id ? -1 : 1;
+	const Entry *x = a, *y = b;
+	uint64_t ix = P.images [x->image].id, iy = P.images [y->image].id;
+	if (ix != iy)
+		return ix < iy ? -1 : 1;
 	return x->token < y->token ? -1 : x->token > y->token;
 }
 
+/* no runtime calls: reads only the tables filled by jit_done */
 static void
 map_write (const char *why)
 {
 	EnterCriticalSection (&P.write_mutex);
 	EnterCriticalSection (&P.mutex);
-	size_t n = P.nmethods;
-	MonoMethod **snap = malloc ((n ? n : 1) * sizeof (MonoMethod *));
-	memcpy (snap, P.methods, n * sizeof (MonoMethod *));
+	uint32_t n = P.nentries, nimages = P.nimages;
 	LeaveCriticalSection (&P.mutex);
 
-	Asm *asms = NULL;           /* few hundred at most: linear search */
-	size_t nasms = 0;
-	Rec *recs = malloc ((n ? n : 1) * sizeof (Rec));
-	size_t nrecs = 0;
-	for (size_t i = 0; i < n; ++i) {
-		guint32 token = mono_method_get_token (snap [i]);
-		if ((token >> 24) != 0x06)
-			continue; /* wrappers */
-		MonoImage *image = mono_class_get_image (mono_method_get_class (snap [i]));
-		size_t a;
-		for (a = 0; a < nasms && asms [a].image != image; ++a)
-			;
-		if (a == nasms) {
-			guint64 id;
-			if (!assembly_id (image, &id))
-				continue;
-			asms = realloc (asms, (nasms + 1) * sizeof (Asm));
-			asms [nasms].id = id;
-			asms [nasms].image = image;
-			nasms ++;
-		}
-		recs [nrecs].id = asms [a].id;
-		recs [nrecs].token = token;
-		nrecs ++;
+	Entry *recs = malloc ((n ? n : 1) * sizeof (Entry));
+	uint32_t nrecs = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		Entry e = P.chunks [i / CHUNK_RECS][i % CHUNK_RECS];
+		if (P.images [e.image].valid)
+			recs [nrecs ++] = e;
 	}
-	free (snap);
-	/* one record per (assembly id, token): instances and recompiles fold into their definition */
-	qsort (recs, nrecs, sizeof (Rec), cmp_rec);
-	size_t nu = 0;
-	for (size_t i = 0; i < nrecs; ++i)
-		if (!nu || recs [i].id != recs [nu - 1].id || recs [i].token != recs [nu - 1].token)
+	/* one record per (assembly id, token), sorted by both */
+	qsort (recs, nrecs, sizeof (Entry), cmp_entry);
+	uint32_t nu = 0;
+	for (uint32_t i = 0; i < nrecs; ++i)
+		if (!nu || P.images [recs [i].image].id != P.images [recs [nu - 1].image].id || recs [i].token != recs [nu - 1].token)
 			recs [nu ++] = recs [i];
 
 	if (nu) {
 		Buf b = { 0 };
-		for (size_t a = 0; a < nasms; ++a) {
+		uint32_t nasms = 0;
+		for (uint32_t i = 0; i < nimages; ++i) {
+			Image *im = &P.images [i];
+			if (!im->valid)
+				continue;
 			put_entry (&b, 0xffffffff);
-			put (&b, &asms [a].id, 8);
-			const char *path = mono_image_get_filename (asms [a].image);
-			if (!path)
-				path = "";
-			put (&b, path, strlen (path) + 1);
+			put (&b, &im->id, 8);
+			put (&b, im->path, strlen (im->path) + 1);
 			while (b.len % 4) {
-				guint8 z = 0;
+				uint8_t z = 0;
 				put (&b, &z, 1);
 			}
+			nasms ++;
 		}
-		static const guint8 hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
-		guint32 score = 1;
-		for (size_t i = 0; i < nu; ++i) {
+		static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
+		uint32_t score = 1;
+		for (uint32_t i = 0; i < nu; ++i) {
 			put_entry (&b, 0xffffffdc);
 			put (&b, hdr, 8);
-			put (&b, &recs [i].id, 8);
+			put (&b, &P.images [recs [i].image].id, 8);
 			put (&b, &recs [i].token, 4);
 			put (&b, &score, 4);
 		}
@@ -192,34 +261,13 @@ map_write (const char *why)
 		if (ok)
 			ok = MoveFileExA (P.tmp, P.name, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 		if (ok)
-			logmsg ("wrote %zu methods, %zu assemblies, %zu bytes to '%s' (%s)", nu, nasms, b.len, P.name, why);
+			logmsg ("wrote %u methods, %u assemblies, %zu bytes to '%s' (%s)", nu, nasms, b.len, P.name, why);
 		else
 			logmsg ("could not write '%s' (%s): error %lu", P.name, why, (unsigned long)GetLastError ());
 		free (b.data);
 	}
 	free (recs);
-	free (asms);
 	LeaveCriticalSection (&P.write_mutex);
-}
-
-static void
-jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
-{
-	if (P.stopped)
-		return;
-	EnterCriticalSection (&P.mutex);
-	if (P.nmethods == P.cap) {
-		size_t c = P.cap ? P.cap * 2 : 16384;
-		MonoMethod **m = realloc (P.methods, c * sizeof (MonoMethod *));
-		if (!m) {
-			LeaveCriticalSection (&P.mutex);
-			return;
-		}
-		P.methods = m;
-		P.cap = c;
-	}
-	P.methods [P.nmethods ++] = method;
-	LeaveCriticalSection (&P.mutex);
 }
 
 static void
@@ -238,10 +286,7 @@ writer_thread (void *arg)
 		Sleep (P.interval * 1000);
 		if (P.stopped)
 			break;
-		/* attached only while it calls into the runtime, so GC and shutdown never wait on a sleeping thread */
-		MonoThread *t = mono_thread_attach (mono_get_root_domain ());
 		map_write ("interval");
-		mono_thread_detach (t);
 	}
 	return 0;
 }
@@ -271,13 +316,13 @@ mono_profiler_init_gnmethods (const char *desc)
 			P.interval = atoi (opt + 9);
 		else
 			logmsg ("ignored option '%s' (interval=SEC)", opt);
-		opt = next ? next : NULL;
+		opt = next;
 		if (opt)
-			*opt = ','; /* the loop head cuts here again */
+			*opt = ',';
 	}
 	if (P.interval <= 0)
 		P.interval = 60;
-	P.outdir = args; /* text after the first ':' up to the first ',' */
+	P.outdir = args;
 	size_t l = strlen (P.outdir);
 	while (l && (P.outdir [l - 1] == '\\' || P.outdir [l - 1] == '/'))
 		P.outdir [--l] = 0;
@@ -300,7 +345,7 @@ mono_profiler_init_gnmethods (const char *desc)
 		base = strrchr (exe, '/');
 	FILETIME c, e, k, u;
 	GetProcessTimes (GetCurrentProcess (), &c, &e, &k, &u);
-	guint64 ft = ((guint64)c.dwHighDateTime << 32) | c.dwLowDateTime;
+	uint64_t ft = ((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime;
 	size_t nl = strlen (P.outdir) + strlen (exe) + 40;
 	P.name = malloc (nl);
 	snprintf (P.name, nl, "%s/%s.%llu.gnm", P.outdir, base ? base + 1 : exe, (unsigned long long)ft);
@@ -309,6 +354,7 @@ mono_profiler_init_gnmethods (const char *desc)
 
 	InitializeCriticalSection (&P.mutex);
 	InitializeCriticalSection (&P.write_mutex);
+	P.chunks [0] = malloc (CHUNK_RECS * sizeof (Entry));
 	logmsg ("capturing compiled managed methods to '%s' every %d s", P.name, P.interval);
 
 	MonoProfilerHandle h = mono_profiler_create (&P);

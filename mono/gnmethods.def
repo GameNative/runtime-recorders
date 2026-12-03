@@ -3,7 +3,6 @@
 LIBRARY mono-2.0-bdwgc.dll
 EXPORTS
 mono_class_get_image
-mono_get_root_domain
 mono_image_get_filename
 mono_image_get_guid
 mono_method_get_class
@@ -12,5 +11,3 @@ mono_profiler_create
 mono_profiler_set_jit_done_callback
 mono_profiler_set_runtime_initialized_callback
 mono_profiler_set_runtime_shutdown_end_callback
-mono_thread_attach
-mono_thread_detach
