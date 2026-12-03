@@ -1,0 +1,4 @@
+LIBRARY gn-clr-recorder.dll
+EXPORTS
+  DllCanUnloadNow PRIVATE
+  DllGetClassObject PRIVATE

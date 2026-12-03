@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          dotnet/build.sh dist
+          mono/build.sh dist
+      - name: Check imports and exports
+        run: |
+          readobj=.toolchain/llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64/bin/llvm-readobj
+          $readobj --coff-imports dist/gn-clr-recorder.dll | grep 'Name: ' | grep -v KERNEL32 && exit 1
+          $readobj --coff-exports dist/gn-clr-recorder.dll | grep -q 'Name: DllGetClassObject'
+          $readobj --coff-exports dist/mono-profiler-gnmethods.dll | grep -q 'Name: mono_profiler_init_gnmethods'
+          true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-recorders
+          path: dist/
+          if-no-files-found: error
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "" \
+            dist/gn-clr-recorder.dll dist/gn-clr-recorder.dll.sha256 \
+            dist/mono-profiler-gnmethods.dll dist/mono-profiler-gnmethods.dll.sha256

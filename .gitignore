@@ -1,0 +1,4 @@
+.toolchain/
+dotnet/out/
+mono/out/
+dist/
