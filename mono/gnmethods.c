@@ -6,8 +6,9 @@
  * MethodDef token, score 1) per compiled method. Generic instances share their definition's token.
  * All runtime calls happen in the jit_done callback, on the compiling thread: it reads the method token
  * and, the first time an image is seen, copies the image's id and path. The writer thread (every interval,
- * default 60 s) and the runtime-shutdown write use only this file's own tables; the writer thread never
- * attaches to the runtime. Files are written to <name>.gnm.tmp and then renamed.
+ * default 60 s, below normal priority) and the runtime-shutdown write use only this file's own tables and
+ * append what is new since the last write: load records for new images, then the new method records in
+ * arrival order (duplicates possible). The writer thread never attaches to the runtime.
  * Only exported Mono embedding API functions are called (declared below).
  * Licensed under the MIT license.
  */
@@ -53,7 +54,7 @@ typedef struct {
 } Entry;
 
 struct _MonoProfiler {
-	char *outdir, *name, *tmp;
+	char *outdir, *name;
 	int interval;
 	volatile int stopped;
 	CRITICAL_SECTION mutex;       /* guards the counts and table appends */
@@ -62,6 +63,8 @@ struct _MonoProfiler {
 	volatile uint32_t nimages;
 	Entry *chunks [MAX_CHUNKS];   /* chunks never move; entries below nentries never change */
 	volatile uint32_t nentries;
+	uint32_t written_images, written_entries; /* already in the file (write_mutex) */
+	int failed;                               /* a write failed: stop appending */
 };
 
 static MonoProfiler P;
@@ -196,17 +199,7 @@ put_entry (Buf *b, uint32_t offset)
 	put (b, &offset, 4);
 }
 
-static int
-cmp_entry (const void *a, const void *b)
-{
-	const Entry *x = a, *y = b;
-	uint64_t ix = P.images [x->image].id, iy = P.images [y->image].id;
-	if (ix != iy)
-		return ix < iy ? -1 : 1;
-	return x->token < y->token ? -1 : x->token > y->token;
-}
-
-/* no runtime calls: reads only the tables filled by jit_done */
+/* no runtime calls: appends the tail of the tables filled by jit_done */
 static void
 map_write (const char *why)
 {
@@ -214,59 +207,54 @@ map_write (const char *why)
 	EnterCriticalSection (&P.mutex);
 	uint32_t n = P.nentries, nimages = P.nimages;
 	LeaveCriticalSection (&P.mutex);
-
-	Entry *recs = malloc ((n ? n : 1) * sizeof (Entry));
-	uint32_t nrecs = 0;
-	for (uint32_t i = 0; i < n; ++i) {
-		Entry e = P.chunks [i / CHUNK_RECS][i % CHUNK_RECS];
-		if (P.images [e.image].valid)
-			recs [nrecs ++] = e;
+	if (P.failed || (n == P.written_entries && nimages == P.written_images)) {
+		LeaveCriticalSection (&P.write_mutex);
+		return;
 	}
-	/* one record per (assembly id, token), sorted by both */
-	qsort (recs, nrecs, sizeof (Entry), cmp_entry);
-	uint32_t nu = 0;
-	for (uint32_t i = 0; i < nrecs; ++i)
-		if (!nu || P.images [recs [i].image].id != P.images [recs [nu - 1].image].id || recs [i].token != recs [nu - 1].token)
-			recs [nu ++] = recs [i];
 
-	if (nu) {
-		Buf b = { 0 };
-		uint32_t nasms = 0;
-		for (uint32_t i = 0; i < nimages; ++i) {
-			Image *im = &P.images [i];
-			if (!im->valid)
-				continue;
-			put_entry (&b, 0xffffffff);
-			put (&b, &im->id, 8);
-			put (&b, im->path, strlen (im->path) + 1);
-			while (b.len % 4) {
-				uint8_t z = 0;
-				put (&b, &z, 1);
-			}
-			nasms ++;
+	/* entries and images below the counts never change, so they are read without the mutex */
+	Buf b = { 0 };
+	for (uint32_t i = P.written_images; i < nimages; ++i) {
+		Image *im = &P.images [i];
+		if (!im->valid)
+			continue;
+		put_entry (&b, 0xffffffff);
+		put (&b, &im->id, 8);
+		put (&b, im->path, strlen (im->path) + 1);
+		while (b.len % 4) {
+			uint8_t z = 0;
+			put (&b, &z, 1);
 		}
-		static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
-		uint32_t score = 1;
-		for (uint32_t i = 0; i < nu; ++i) {
-			put_entry (&b, 0xffffffdc);
-			put (&b, hdr, 8);
-			put (&b, &P.images [recs [i].image].id, 8);
-			put (&b, &recs [i].token, 4);
-			put (&b, &score, 4);
-		}
-		FILE *f = fopen (P.tmp, "wb");
-		int ok = f && fwrite (b.data, 1, b.len, f) == b.len;
+	}
+	static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
+	uint32_t score = 1;
+	for (uint32_t i = P.written_entries; i < n; ++i) {
+		Entry e = P.chunks [i / CHUNK_RECS][i % CHUNK_RECS];
+		if (!P.images [e.image].valid)
+			continue;
+		put_entry (&b, 0xffffffdc);
+		put (&b, hdr, 8);
+		put (&b, &P.images [e.image].id, 8);
+		put (&b, &e.token, 4);
+		put (&b, &score, 4);
+	}
+	int ok = 1;
+	if (b.len) {
+		/* record offsets are file offsets: the file always ends on a record boundary (multiple of 4) */
+		FILE *f = fopen (P.name, "ab");
+		ok = f && fwrite (b.data, 1, b.len, f) == b.len;
 		if (f)
 			ok = (fclose (f) == 0) && ok;
-		if (ok)
-			ok = MoveFileExA (P.tmp, P.name, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-		if (ok)
-			logmsg ("wrote %u methods, %u assemblies, %zu bytes to '%s' (%s)", nu, nasms, b.len, P.name, why);
-		else
-			logmsg ("could not write '%s' (%s): error %lu", P.name, why, (unsigned long)GetLastError ());
-		free (b.data);
 	}
-	free (recs);
+	if (ok) {
+		logmsg ("appended %u methods, %u images, %zu bytes to '%s' (%s)", n - P.written_entries, nimages - P.written_images, b.len, P.name, why);
+		P.written_entries = n;
+		P.written_images = nimages;
+	} else {
+		P.failed = 1;
+		logmsg ("could not write '%s' (%s): error %lu", P.name, why, (unsigned long)GetLastError ());
+	}
+	free (b.data);
 	LeaveCriticalSection (&P.write_mutex);
 }
 
@@ -282,6 +270,7 @@ shutdown_end (MonoProfiler *prof)
 static DWORD WINAPI
 writer_thread (void *arg)
 {
+	SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_BELOW_NORMAL);
 	for (;;) {
 		Sleep (P.interval * 1000);
 		if (P.stopped)
@@ -349,8 +338,6 @@ mono_profiler_init_gnmethods (const char *desc)
 	size_t nl = strlen (P.outdir) + strlen (exe) + 40;
 	P.name = malloc (nl);
 	snprintf (P.name, nl, "%s/%s.%llu.gnm", P.outdir, base ? base + 1 : exe, (unsigned long long)ft);
-	P.tmp = malloc (nl + 4);
-	snprintf (P.tmp, nl + 4, "%s.tmp", P.name);
 
 	InitializeCriticalSection (&P.mutex);
 	InitializeCriticalSection (&P.write_mutex);
