@@ -18,7 +18,7 @@ gi_api_complete (const GiApi *api)
 		api->class_get_image && api->class_get_type_token && api->class_get_type && api->type_get_type &&
 		api->class_from_mono_type && api->class_get_element_class && api->class_get_rank && api->type_get_ptr_type &&
 		api->unity_generic_argument_count && api->unity_generic_argument_at && api->unity_generic_type_definition &&
-		api->image_index;
+		api->image_index && api->runtime_known;
 }
 
 int
@@ -183,6 +183,86 @@ gi_describe (const GiApi *api, void *method, int method_args_ok, uint8_t *out, i
 			return r;
 	}
 	return o.n;
+}
+
+static uint32_t
+hash_desc (const uint8_t *p, int n)
+{
+	uint32_t h = 2166136261u;
+	for (int i = 0; i < n; ++i)
+		h = (h ^ p [i]) * 16777619u;
+	return h;
+}
+
+/* 1 added, 0 already there, -1 full; the caller holds the lock */
+static int
+set_add (GiSet *set, const uint8_t *d, int n, uint32_t h)
+{
+	/* the slot table may be committed only at the first insert */
+	if (!set->n && set->grow && !set->grow (set->ctx, 0, 0))
+		return -1;
+	uint32_t mask = set->nslots - 1, s = h & mask;
+	for (;; s = (s + 1) & mask) {
+		uint32_t k = set->slots [s];
+		if (!k)
+			break;
+		const GiEntry *e = &set->entries [k - 1];
+		if (e->len == (uint32_t)n) {
+			const uint8_t *b = set->bytes + e->offset;
+			int i = 0;
+			while (i < n && b [i] == d [i])
+				i ++;
+			if (i == n)
+				return 0;
+		}
+	}
+	uint32_t k = set->n;
+	if (k >= set->max || set->used + (uint64_t)n > set->bytes_max ||
+		(set->grow && !set->grow (set->ctx, k + 1, set->used + (uint64_t)n)))
+		return -1;
+	for (int i = 0; i < n; ++i)
+		set->bytes [set->used + i] = d [i];
+	set->entries [k].offset = (uint32_t)set->used;
+	set->entries [k].len = (uint32_t)n;
+	set->used += (uint64_t)n;
+	set->slots [s] = k + 1;
+	__atomic_store_n (&set->n, k + 1, __ATOMIC_RELEASE);
+	return 1;
+}
+
+int
+gi_record (const GiApi *api, GiSet *set, volatile int32_t *state, void *method, void (*lock) (void), void (*unlock) (void))
+{
+	if (*state == GI_STATE_OFF)
+		return GI_OFF;
+	/* the one test a method that is not a generic instance takes */
+	if (!api->method_get_context (method))
+		return GI_NOT_GENERIC;
+	if (*state == GI_STATE_UNKNOWN && !api->runtime_known ()) {
+		*state = GI_STATE_OFF;
+		return GI_OFF;
+	}
+	int check = gi_layout_check (api, method);
+	if (check == 0) {
+		*state = GI_STATE_OFF;
+		return GI_OFF;
+	}
+	if (check == 1 && *state == GI_STATE_UNKNOWN)
+		*state = GI_STATE_OK;
+	uint8_t desc [GI_MAX_DESC];
+	int n = gi_describe (api, method, *state == GI_STATE_OK, desc, sizeof (desc));
+	if (n <= 0)
+		return n;
+	uint32_t h = hash_desc (desc, n);
+	lock ();
+	int r = *state == GI_STATE_OFF ? -1 : set_add (set, desc, n, h);
+	unlock ();
+	if (r < 0) {
+		int was = *state;
+		*state = GI_STATE_OFF;
+		return was == GI_STATE_OFF ? GI_OFF : GI_FULL;
+	}
+	return r;
 }
 
 /* ---- writer ---- */

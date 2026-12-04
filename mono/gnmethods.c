@@ -64,13 +64,6 @@ typedef struct {
 	uint32_t token;
 } Entry;
 
-typedef struct {
-	uint32_t offset;   /* in inst_bytes */
-	uint32_t len;
-} Instance;
-
-enum { LAYOUT_UNKNOWN = 0, LAYOUT_OK = 1, LAYOUT_OFF = -1 };
-
 static struct {
 	char name [MAX_PATH * 2];
 	DWORD interval_ms;
@@ -88,17 +81,13 @@ static struct {
 	int failed;
 	uint8_t out [OUT_BUF];
 	uint32_t out_len;
-	/* generic instances: distinct descriptions (ginst.h), appended by jit_done under lock */
+	/* generic instances: distinct descriptions (ginst.h), added by jit_done under lock */
 	GiApi api;
-	volatile LONG gi_state;        /* LAYOUT_*: whether method type arguments can be read */
-	volatile LONG gi_version_checked;
-	uint32_t *inst_slots;          /* INSTANCE_SLOTS, index + 1, 0 = empty; committed at the first instance */
-	int inst_slots_ready;
-	Instance *insts;               /* MAX_INSTANCES reserved */
-	uint64_t insts_committed;
-	uint8_t *inst_bytes;           /* INSTANCE_BYTES reserved */
-	uint64_t inst_bytes_committed, inst_bytes_used;
-	volatile uint32_t ninsts;
+	volatile int32_t gi_state;     /* GI_STATE_*: off for the session on a layout disagreement or a full table */
+	volatile LONG runtime_checked, runtime_ok;
+	GiSet insts;
+	int slots_committed;
+	uint64_t entries_committed, bytes_committed;
 	uint32_t written_insts;
 	GiWriter writer;
 	uint8_t record [GI_RECORD_BYTES];
@@ -305,104 +294,62 @@ commit_more (uint8_t *base, uint64_t *committed, uint64_t need, uint64_t reserve
 	return 1;
 }
 
-static uint32_t
-desc_hash (const uint8_t *p, int n)
+/* GiSet grow: the slot table at the first instance, then entries and description bytes in COMMIT_STEP pieces */
+static int
+grow_instances (void *ctx, uint32_t need_entries, uint64_t need_bytes)
 {
-	uint32_t h = 2166136261u;
-	for (int i = 0; i < n; ++i)
-		h = (h ^ p [i]) * 16777619u;
-	return h;
+	if (!G.slots_committed)
+		G.slots_committed = VirtualAlloc (G.insts.slots, INSTANCE_SLOTS * sizeof (uint32_t), MEM_COMMIT, PAGE_READWRITE) ? 1 : -1;
+	return G.slots_committed == 1 &&
+		commit_more ((uint8_t *)G.insts.entries, &G.entries_committed, (uint64_t)need_entries * sizeof (GiEntry),
+			(uint64_t)MAX_INSTANCES * sizeof (GiEntry)) &&
+		commit_more (G.insts.bytes, &G.bytes_committed, need_bytes, INSTANCE_BYTES);
 }
 
-/* Mono 5.x or 6.x: the generic context and instance layout of ginst.h */
+/* Mono 5.x or 6.x: the generic context and instance layout of ginst.h; asked once */
 static int
 known_runtime (void)
 {
+	if (G.runtime_checked)
+		return G.runtime_ok;
+	if (InterlockedCompareExchange (&G.runtime_checked, 1, 0))
+		return G.runtime_ok;
 	char *(*build_info) (void);
 	void (*mono_free) (void *);
 	HMODULE mono = NULL;
-	if (!GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			(LPCSTR)(void *)mono_method_get_token, &mono) ||
-		!(*(FARPROC *)&build_info = GetProcAddress (mono, "mono_get_runtime_build_info")) ||
-		!(*(FARPROC *)&mono_free = GetProcAddress (mono, "mono_free")))
-		return 0;
-	char *v = build_info ();
-	int ok = v && (v [0] == '5' || v [0] == '6') && v [1] == '.';
-	if (v) {
-		note ("runtime ", v, 0);
-		mono_free (v);
+	int ok = 0;
+	if (GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCSTR)(void *)mono_method_get_token, &mono) &&
+		(*(FARPROC *)&build_info = GetProcAddress (mono, "mono_get_runtime_build_info")) &&
+		(*(FARPROC *)&mono_free = GetProcAddress (mono, "mono_free"))) {
+		char *v = build_info ();
+		ok = v && (v [0] == '5' || v [0] == '6') && v [1] == '.';
+		if (v) {
+			note ("runtime ", v, 0);
+			mono_free (v);
+		}
 	}
+	if (!ok)
+		note ("generic instances off: ", "not a Mono 5 or 6 runtime", 0);
+	InterlockedExchange (&G.runtime_ok, ok);
 	return ok;
 }
 
-/* the type arguments of a compiled generic instance, once per distinct instance */
+static void lock_tables (void) { AcquireSRWLockExclusive (&G.lock); }
+static void unlock_tables (void) { ReleaseSRWLockExclusive (&G.lock); }
+
+/* the type arguments of a compiled generic instance, once per distinct instance (gi_record) */
 static void
 record_instance (MonoMethod *method)
 {
-	if (G.gi_state == LAYOUT_OFF)
+	int r = gi_record (&G.api, &G.insts, &G.gi_state, method, lock_tables, unlock_tables);
+	if (r >= 0 || r == GI_OFF)
 		return;
-	if (!InterlockedCompareExchange (&G.gi_version_checked, 1, 0) && !known_runtime ()) {
-		InterlockedExchange (&G.gi_state, LAYOUT_OFF);
-		note ("generic instances off: ", "not a Mono 5 or 6 runtime", 0);
-		return;
-	}
-	int check = gi_layout_check (&G.api, method);
-	if (check == 0) {
-		if (InterlockedExchange (&G.gi_state, LAYOUT_OFF) != LAYOUT_OFF)
-			note ("generic instances off: ", "generic context does not match the exported functions", 0);
-		return;
-	}
-	if (check == 1 && G.gi_state == LAYOUT_UNKNOWN)
-		InterlockedCompareExchange (&G.gi_state, LAYOUT_OK, LAYOUT_UNKNOWN);
-	uint8_t desc [GI_MAX_DESC];
-	int n = gi_describe (&G.api, method, G.gi_state == LAYOUT_OK, desc, sizeof (desc));
-	if (n <= 0) {
-		static const int kinds [] = { 0, SKIP_GI_TYPE, SKIP_GI_LAYOUT, SKIP_GI_SIZE, SKIP_GI_IMAGE };
-		if (n < 0 && -n < (int)(sizeof (kinds) / sizeof (kinds [0])))
-			skip (kinds [-n], mono_method_get_token (method));
-		return;
-	}
-	uint32_t h = desc_hash (desc, n);
-	AcquireSRWLockExclusive (&G.lock);
-	if (!G.inst_slots_ready) {
-		G.inst_slots_ready = VirtualAlloc (G.inst_slots, INSTANCE_SLOTS * sizeof (uint32_t), MEM_COMMIT, PAGE_READWRITE) ? 1 : -1;
-	}
-	int full = G.inst_slots_ready != 1;
-	uint32_t s = h & (INSTANCE_SLOTS - 1);
-	while (!full) {
-		uint32_t k = G.inst_slots [s];
-		if (!k)
-			break;
-		Instance *e = &G.insts [k - 1];
-		if (e->len == (uint32_t)n) {
-			const uint8_t *b = G.inst_bytes + e->offset;
-			int i = 0;
-			while (i < n && b [i] == desc [i])
-				i ++;
-			if (i == n) {
-				ReleaseSRWLockExclusive (&G.lock);
-				return;
-			}
-		}
-		s = (s + 1) & (INSTANCE_SLOTS - 1);
-	}
-	uint32_t k = G.ninsts;
-	if (!full && (k >= MAX_INSTANCES ||
-			!commit_more ((uint8_t *)G.insts, &G.insts_committed, (uint64_t)(k + 1) * sizeof (Instance), (uint64_t)MAX_INSTANCES * sizeof (Instance)) ||
-			!commit_more (G.inst_bytes, &G.inst_bytes_committed, G.inst_bytes_used + (uint64_t)n, INSTANCE_BYTES)))
-		full = 1;
-	if (!full) {
-		memcpy (G.inst_bytes + G.inst_bytes_used, desc, (size_t)n);
-		G.insts [k].offset = (uint32_t)G.inst_bytes_used;
-		G.insts [k].len = (uint32_t)n;
-		G.inst_bytes_used += (uint64_t)n;
-		G.inst_slots [s] = k + 1;
-		MemoryBarrier ();
-		G.ninsts = k + 1;
-	}
-	ReleaseSRWLockExclusive (&G.lock);
-	if (full)
-		skip (SKIP_GI_FULL, mono_method_get_token (method));
+	static const int kinds [] = { 0, SKIP_GI_TYPE, SKIP_GI_LAYOUT, SKIP_GI_SIZE, SKIP_GI_IMAGE };
+	if (r == GI_FULL)
+		note ("generic instances off: ", "table full", 0);
+	else if (-r < (int)(sizeof (kinds) / sizeof (kinds [0])))
+		skip (kinds [-r], mono_method_get_token (method));
 }
 
 static void
@@ -504,12 +451,13 @@ write_instances (uint32_t from, uint32_t to)
 {
 	gi_writer_reset (&G.writer);
 	for (uint32_t i = from; i < to; ++i) {
-		const uint8_t *d = G.inst_bytes + G.insts [i].offset;
-		if (gi_writer_add (&G.writer, d, G.insts [i].len))
+		const GiEntry *e = &G.insts.entries [i];
+		const uint8_t *d = G.insts.bytes + e->offset;
+		if (gi_writer_add (&G.writer, d, e->len))
 			continue;
 		out (G.record, gi_writer_finish (&G.writer, image_id_of, G.record));
 		gi_writer_reset (&G.writer);
-		gi_writer_add (&G.writer, d, G.insts [i].len);
+		gi_writer_add (&G.writer, d, e->len);
 	}
 	out (G.record, gi_writer_finish (&G.writer, image_id_of, G.record));
 }
@@ -522,7 +470,7 @@ map_write (void)
 	static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
 	AcquireSRWLockExclusive (&G.write_lock);
 	AcquireSRWLockShared (&G.lock);
-	uint32_t n = G.nentries, nimages = G.nimages, ninsts = G.ninsts;
+	uint32_t n = G.nentries, nimages = G.nimages, ninsts = G.insts.n;
 	ReleaseSRWLockShared (&G.lock);
 	if (G.failed || (n == G.written_entries && nimages == G.written_images && ninsts == G.written_insts)) {
 		ReleaseSRWLockExclusive (&G.write_lock);
@@ -629,14 +577,19 @@ setup_instances (void)
 	LOOKUP (unity_generic_argument_at, "mono_unity_class_get_generic_argument_at");
 	LOOKUP (unity_generic_type_definition, "mono_unity_class_get_generic_type_definition");
 	api.image_index = gi_image_index;
+	api.runtime_known = known_runtime;
 	if (!gi_api_complete (&api)) {
 		note ("generic instances off: ", "runtime without the generic class functions", 0);
 		return;
 	}
-	G.inst_slots = VirtualAlloc (NULL, INSTANCE_SLOTS * sizeof (uint32_t), MEM_RESERVE, PAGE_NOACCESS);
-	G.insts = VirtualAlloc (NULL, (SIZE_T)MAX_INSTANCES * sizeof (Instance), MEM_RESERVE, PAGE_NOACCESS);
-	G.inst_bytes = VirtualAlloc (NULL, INSTANCE_BYTES, MEM_RESERVE, PAGE_NOACCESS);
-	if (!G.inst_slots || !G.insts || !G.inst_bytes) {
+	G.insts.slots = VirtualAlloc (NULL, INSTANCE_SLOTS * sizeof (uint32_t), MEM_RESERVE, PAGE_NOACCESS);
+	G.insts.entries = VirtualAlloc (NULL, (SIZE_T)MAX_INSTANCES * sizeof (GiEntry), MEM_RESERVE, PAGE_NOACCESS);
+	G.insts.bytes = VirtualAlloc (NULL, INSTANCE_BYTES, MEM_RESERVE, PAGE_NOACCESS);
+	G.insts.nslots = INSTANCE_SLOTS;
+	G.insts.max = MAX_INSTANCES;
+	G.insts.bytes_max = INSTANCE_BYTES;
+	G.insts.grow = grow_instances;
+	if (!G.insts.slots || !G.insts.entries || !G.insts.bytes) {
 		note ("generic instances off: ", "could not reserve memory", 0);
 		return;
 	}

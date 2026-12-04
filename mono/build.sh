@@ -10,7 +10,7 @@ obj="$(mktemp -d)"
 trap 'rm -rf "$obj"' EXIT
 "$bin/x86_64-w64-mingw32-dlltool" -d "$here/gnmethods.def" -l "$obj/libmono-2.0-bdwgc.a"
 # host test of the generic instance descriptions and records
-cc -std=c99 -O1 -Wall -Werror -o "$obj/ginst_test" "$here/tests/ginst_test.c" "$here/ginst.c"
+cc -std=gnu99 -O2 -Wall -Werror -o "$obj/ginst_test" "$here/tests/ginst_test.c" "$here/ginst.c"
 "$obj/ginst_test"
 # no C runtime: own entry point, KERNEL32 and the Mono import library only
 for src in gnmethods ginst; do

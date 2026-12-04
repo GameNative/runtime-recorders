@@ -71,9 +71,39 @@ typedef struct {
 	void *(*unity_generic_type_definition) (void *klass);
 	/* the recorder's index of a file-backed image, or -1 */
 	int (*image_index) (void *image);
+	/* 1 when the runtime has the structure layout of ginst.h (asked once per generic instance until it says) */
+	int (*runtime_known) (void);
 } GiApi;
 
-enum { GI_NOT_GENERIC = 0, GI_SKIP_TYPE = -1, GI_SKIP_LAYOUT = -2, GI_SKIP_SIZE = -3, GI_SKIP_IMAGE = -4 };
+enum { GI_NOT_GENERIC = 0, GI_SKIP_TYPE = -1, GI_SKIP_LAYOUT = -2, GI_SKIP_SIZE = -3, GI_SKIP_IMAGE = -4,
+	GI_OFF = -5, GI_FULL = -6 };
+
+/* session table of distinct descriptions: fixed capacity, memory from the caller (grow commits more of it) */
+typedef struct {
+	uint32_t offset, len;
+} GiEntry;
+typedef struct {
+	uint32_t *slots;        /* nslots (power of two, >= 2 * max), entry index + 1, 0 = empty; zeroed */
+	uint32_t nslots, max;
+	GiEntry *entries;       /* max */
+	uint8_t *bytes;         /* bytes_max */
+	uint64_t bytes_max, used;
+	volatile uint32_t n;    /* entries below n never change */
+	/* makes entries [0, need_entries) and bytes [0, need_bytes) writable; 0 when it cannot */
+	int (*grow) (void *ctx, uint32_t need_entries, uint64_t need_bytes);
+	void *ctx;
+} GiSet;
+
+enum { GI_STATE_UNKNOWN = 0, GI_STATE_OK = 1, GI_STATE_OFF = -1 };
+
+/*
+ * The whole per-method work of jit_done for generic instances. A method without a generic context returns after
+ * one call (mono_method_get_context). Otherwise: the runtime and layout checks (state: GI_STATE_*, turned off for
+ * the session on a disagreement or when the table is full), the description (runtime calls, no lock held), then the
+ * table insert between lock and unlock (no runtime calls). Returns 1 new, 0 known or not generic, or GI_SKIP_*,
+ * GI_OFF (recording off), GI_FULL (the table just filled: recording off from now on).
+ */
+int gi_record (const GiApi *api, GiSet *set, volatile int32_t *state, void *method, void (*lock) (void), void (*unlock) (void));
 
 /* 1 when every function the description needs is there */
 int gi_api_complete (const GiApi *api);

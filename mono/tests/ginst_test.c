@@ -1,7 +1,9 @@
 /* Host test of ginst.c: descriptions from a mock runtime, a record from them, decoded again. */
 #include "../ginst.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct MClass MClass;
 typedef struct {
@@ -48,11 +50,36 @@ static uint32_t u_count (void *k) { return ((MClass *)k)->argc; }
 static void *u_at (void *k, uint32_t i) { return i < ((MClass *)k)->argc ? ((MClass *)k)->args [i] : NULL; }
 static void *u_def (void *k) { return ((MClass *)k)->def; }
 static int img_index (void *image) { return (int)(intptr_t)image - 1; }
+static int runtime_known (void) { return 1; }
+static void nop (void) {}
 
 static const GiApi api = {
 	m_class, m_token, m_context, c_context, c_image, c_token, c_type, t_type, t_class, c_elem, c_rank, t_ptr,
-	u_count, u_at, u_def, img_index
+	u_count, u_at, u_def, img_index, runtime_known
 };
+
+static GiSet *
+new_set (uint32_t max)
+{
+	GiSet *set = calloc (1, sizeof (GiSet));
+	set->max = max;
+	set->nslots = 2;
+	while (set->nslots < 2 * max)
+		set->nslots *= 2;
+	set->slots = calloc (set->nslots, sizeof (uint32_t));
+	set->entries = calloc (max, sizeof (GiEntry));
+	set->bytes_max = (uint64_t)max * 64;
+	set->bytes = malloc (set->bytes_max);
+	return set;
+}
+
+static double
+now_ns (void)
+{
+	struct timespec t;
+	clock_gettime (CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e9 + t.tv_nsec;
+}
 
 static MClass *
 mk (MClass *c, int kind, int image, uint32_t token)
@@ -263,6 +290,51 @@ main (void)
 	for (uint32_t i = 0; i < len; ++i)
 		printf ("%s%02x", i % 24 ? "" : "\n  ", rec [i]);
 	printf ("\n");
+
+	/* gi_record: the jit_done work; a method without a generic context, dedupe, a full table turns recording off */
+	{
+		GiSet *set = new_set (3);
+		volatile int32_t state = GI_STATE_UNKNOWN;
+		CHECK (gi_record (&api, set, &state, &plain, nop, nop) == GI_NOT_GENERIC && state == GI_STATE_UNKNOWN);
+		CHECK (gi_record (&api, set, &state, &m2, nop, nop) == GI_SKIP_LAYOUT);
+		CHECK (gi_record (&api, set, &state, &m1, nop, nop) == 1 && state == GI_STATE_OK);
+		CHECK (gi_record (&api, set, &state, &m1, nop, nop) == 0);
+		CHECK (gi_record (&api, set, &state, &m2, nop, nop) == 1);
+		CHECK (gi_record (&api, set, &state, &m3, nop, nop) == 1 && set->n == 3);
+		CHECK (gi_record (&api, set, &state, &m4, nop, nop) == GI_FULL && state == GI_STATE_OFF);
+		CHECK (gi_record (&api, set, &state, &m1, nop, nop) == GI_OFF && set->n == 3);
+		volatile int32_t bad_state = GI_STATE_UNKNOWN;
+		CHECK (gi_record (&api, set, &bad_state, &bad, nop, nop) == GI_OFF && bad_state == GI_STATE_OFF);
+	}
+
+	/* cost per jit_done of the added work (mock runtime calls: field reads, like the real accessors) */
+	{
+		enum { N = 20000000, G = 1000000 };
+		GiSet *set = new_set (G + 16);
+		volatile int32_t state = GI_STATE_UNKNOWN;
+		gi_record (&api, set, &state, &m1, nop, nop);
+		double t0 = now_ns ();
+		for (int i = 0; i < N; ++i)
+			gi_record (&api, set, &state, &plain, nop, nop);
+		double plain_ns = (now_ns () - t0) / N;
+		t0 = now_ns ();
+		for (int i = 0; i < G; ++i) {
+			m1.token = 0x06000000 | (uint32_t)(i + 0x10000);
+			gi_record (&api, set, &state, &m1, nop, nop);
+		}
+		double new_ns = (now_ns () - t0) / G;
+		t0 = now_ns ();
+		for (int i = 0; i < G; ++i) {
+			m1.token = 0x06000000 | (uint32_t)(i + 0x10000);
+			gi_record (&api, set, &state, &m1, nop, nop);
+		}
+		double seen_ns = (now_ns () - t0) / G;
+		m1.token = 0x06000100;
+		CHECK (set->n == G + 1);
+		printf ("ginst_test cost per jit_done: not generic %.1f ns, generic instance (2 class args, nested List<int[]>) "
+			"new %.1f ns, already recorded %.1f ns; %.1f description bytes per instance\n",
+			plain_ns, new_ns, seen_ns, (double)set->used / set->n);
+	}
 
 	/* many instances: several records, each within its limits */
 	gi_writer_reset (&w);
