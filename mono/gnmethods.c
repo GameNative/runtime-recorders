@@ -3,17 +3,24 @@
  * JIT-compiled and writes them to a local file.
  *   MONO_PROFILE=gnmethods:<output dir>[,interval=SEC]
  * Output: <output dir>/<exe>.<FILETIME>.gnm, one record per assembly and one record (assembly id,
- * MethodDef token, score 1) per compiled method. Generic instances share their definition's token.
- * All runtime calls happen in the jit_done callback, on the compiling thread: it reads the method token
- * and, the first time an image is seen, copies the image's id and path. The writer thread (every interval,
- * default 60 s, below normal priority, 64 KB stack) and the runtime-shutdown write use only this file's
- * own tables and append what is new since the last write.
+ * MethodDef token, score 1) per compiled method (extension kind 8 version 1). Generic instances share their
+ * definition's token; their type arguments go in kind 8 version 2 records (ginst.h), once per distinct instance.
+ * All runtime calls happen in the jit_done callback, on the compiling thread: it reads the method token,
+ * describes a generic instance's type arguments and, the first time an image is seen, copies the image's id and
+ * path. The writer thread (every interval, default 60 s, below normal priority, 64 KB stack) and the
+ * runtime-shutdown write use only this file's own tables and append what is new since the last write.
  * No C runtime: KERNEL32 and the Mono embedding API only. Tables live in reserved regions, committed as
  * they grow; nothing is freed or moved.
+ * Type arguments: class arguments through exported functions (Unity's mono_unity_class_get_generic_*); method
+ * arguments have no exported accessor and are read from the method's generic context (ginst.h), only on a
+ * Mono 5 or 6 runtime and only while that structure agrees with the exported functions on every compiled method
+ * of a generic class (one disagreement turns kind 8 version 2 off for the session). The functions beyond the
+ * imports are looked up in the runtime at start; without them there are no version 2 records.
  * Licensed under the MIT license.
  */
 #include <windows.h>
 #include <stdint.h>
+#include "ginst.h"
 
 typedef struct _MonoProfiler MonoProfiler;
 typedef struct _MonoProfilerDesc *MonoProfilerHandle;
@@ -40,6 +47,9 @@ MONO_API_IMPORT int mono_image_is_dynamic (MonoImage *image);
 #define MAX_ENTRIES (32u << 20)          /* 256 MB reserved, committed in COMMIT_STEP pieces */
 #define COMMIT_STEP (64u << 10)
 #define OUT_BUF 65536
+#define MAX_INSTANCES (1u << 17)         /* distinct generic instances per session */
+#define INSTANCE_SLOTS (MAX_INSTANCES * 2)
+#define INSTANCE_BYTES (16u << 20)       /* descriptions, reserved, committed in COMMIT_STEP pieces */
 
 typedef struct {
 	MonoImage *image;
@@ -53,6 +63,13 @@ typedef struct {
 	uint32_t image;
 	uint32_t token;
 } Entry;
+
+typedef struct {
+	uint32_t offset;   /* in inst_bytes */
+	uint32_t len;
+} Instance;
+
+enum { LAYOUT_UNKNOWN = 0, LAYOUT_OK = 1, LAYOUT_OFF = -1 };
 
 static struct {
 	char name [MAX_PATH * 2];
@@ -71,6 +88,20 @@ static struct {
 	int failed;
 	uint8_t out [OUT_BUF];
 	uint32_t out_len;
+	/* generic instances: distinct descriptions (ginst.h), appended by jit_done under lock */
+	GiApi api;
+	volatile LONG gi_state;        /* LAYOUT_*: whether method type arguments can be read */
+	volatile LONG gi_version_checked;
+	uint32_t *inst_slots;          /* INSTANCE_SLOTS, index + 1, 0 = empty; committed at the first instance */
+	int inst_slots_ready;
+	Instance *insts;               /* MAX_INSTANCES reserved */
+	uint64_t insts_committed;
+	uint8_t *inst_bytes;           /* INSTANCE_BYTES reserved */
+	uint64_t inst_bytes_committed, inst_bytes_used;
+	volatile uint32_t ninsts;
+	uint32_t written_insts;
+	GiWriter writer;
+	uint8_t record [GI_RECORD_BYTES];
 } G;
 
 /* the compiler may emit these for copies and zeroing */
@@ -147,10 +178,13 @@ note (const char *a, const char *b, uint32_t token)
 	OutputDebugStringA (line);
 }
 
-enum { SKIP_NO_METHOD = 1, SKIP_TOKEN, SKIP_NO_CLASS, SKIP_NO_IMAGE, SKIP_DYNAMIC, SKIP_NO_GUID, SKIP_NO_PATH, SKIP_FULL, SKIP_KINDS };
+enum { SKIP_NO_METHOD = 1, SKIP_TOKEN, SKIP_NO_CLASS, SKIP_NO_IMAGE, SKIP_DYNAMIC, SKIP_NO_GUID, SKIP_NO_PATH, SKIP_FULL,
+	SKIP_GI_TYPE, SKIP_GI_LAYOUT, SKIP_GI_SIZE, SKIP_GI_IMAGE, SKIP_GI_FULL, SKIP_KINDS };
 static const char skip_names [SKIP_KINDS][56] = {
 	"", "no method", "token not a MethodDef (wrapper or dynamic method)", "no class", "no image",
-	"dynamic image", "image without MVID", "image without usable file name", "table full"
+	"dynamic image", "image without MVID", "image without usable file name", "table full",
+	"generic instance: type argument not recorded", "generic instance: method arguments not readable",
+	"generic instance: description too long", "generic instance: argument image", "generic instance: table full"
 };
 static volatile LONG skip_seen [SKIP_KINDS];
 
@@ -252,6 +286,125 @@ image_index (MonoImage *image)
 	return i;
 }
 
+/* image index for a generic instance description: file-backed images only */
+static int
+gi_image_index (void *image)
+{
+	int i = image ? image_index (image) : -1;
+	return i >= 0 && G.images [i].valid == 1 ? i : -1;
+}
+
+static int
+commit_more (uint8_t *base, uint64_t *committed, uint64_t need, uint64_t reserved)
+{
+	while (need > *committed) {
+		if (*committed + COMMIT_STEP > reserved || !VirtualAlloc (base + *committed, COMMIT_STEP, MEM_COMMIT, PAGE_READWRITE))
+			return 0;
+		*committed += COMMIT_STEP;
+	}
+	return 1;
+}
+
+static uint32_t
+desc_hash (const uint8_t *p, int n)
+{
+	uint32_t h = 2166136261u;
+	for (int i = 0; i < n; ++i)
+		h = (h ^ p [i]) * 16777619u;
+	return h;
+}
+
+/* Mono 5.x or 6.x: the generic context and instance layout of ginst.h */
+static int
+known_runtime (void)
+{
+	char *(*build_info) (void);
+	void (*mono_free) (void *);
+	HMODULE mono = NULL;
+	if (!GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCSTR)(void *)mono_method_get_token, &mono) ||
+		!(*(FARPROC *)&build_info = GetProcAddress (mono, "mono_get_runtime_build_info")) ||
+		!(*(FARPROC *)&mono_free = GetProcAddress (mono, "mono_free")))
+		return 0;
+	char *v = build_info ();
+	int ok = v && (v [0] == '5' || v [0] == '6') && v [1] == '.';
+	if (v) {
+		note ("runtime ", v, 0);
+		mono_free (v);
+	}
+	return ok;
+}
+
+/* the type arguments of a compiled generic instance, once per distinct instance */
+static void
+record_instance (MonoMethod *method)
+{
+	if (G.gi_state == LAYOUT_OFF)
+		return;
+	if (!InterlockedCompareExchange (&G.gi_version_checked, 1, 0) && !known_runtime ()) {
+		InterlockedExchange (&G.gi_state, LAYOUT_OFF);
+		note ("generic instances off: ", "not a Mono 5 or 6 runtime", 0);
+		return;
+	}
+	int check = gi_layout_check (&G.api, method);
+	if (check == 0) {
+		if (InterlockedExchange (&G.gi_state, LAYOUT_OFF) != LAYOUT_OFF)
+			note ("generic instances off: ", "generic context does not match the exported functions", 0);
+		return;
+	}
+	if (check == 1 && G.gi_state == LAYOUT_UNKNOWN)
+		InterlockedCompareExchange (&G.gi_state, LAYOUT_OK, LAYOUT_UNKNOWN);
+	uint8_t desc [GI_MAX_DESC];
+	int n = gi_describe (&G.api, method, G.gi_state == LAYOUT_OK, desc, sizeof (desc));
+	if (n <= 0) {
+		static const int kinds [] = { 0, SKIP_GI_TYPE, SKIP_GI_LAYOUT, SKIP_GI_SIZE, SKIP_GI_IMAGE };
+		if (n < 0 && -n < (int)(sizeof (kinds) / sizeof (kinds [0])))
+			skip (kinds [-n], mono_method_get_token (method));
+		return;
+	}
+	uint32_t h = desc_hash (desc, n);
+	AcquireSRWLockExclusive (&G.lock);
+	if (!G.inst_slots_ready) {
+		G.inst_slots_ready = VirtualAlloc (G.inst_slots, INSTANCE_SLOTS * sizeof (uint32_t), MEM_COMMIT, PAGE_READWRITE) ? 1 : -1;
+	}
+	int full = G.inst_slots_ready != 1;
+	uint32_t s = h & (INSTANCE_SLOTS - 1);
+	while (!full) {
+		uint32_t k = G.inst_slots [s];
+		if (!k)
+			break;
+		Instance *e = &G.insts [k - 1];
+		if (e->len == (uint32_t)n) {
+			const uint8_t *b = G.inst_bytes + e->offset;
+			int i = 0;
+			while (i < n && b [i] == desc [i])
+				i ++;
+			if (i == n) {
+				ReleaseSRWLockExclusive (&G.lock);
+				return;
+			}
+		}
+		s = (s + 1) & (INSTANCE_SLOTS - 1);
+	}
+	uint32_t k = G.ninsts;
+	if (!full && (k >= MAX_INSTANCES ||
+			!commit_more ((uint8_t *)G.insts, &G.insts_committed, (uint64_t)(k + 1) * sizeof (Instance), (uint64_t)MAX_INSTANCES * sizeof (Instance)) ||
+			!commit_more (G.inst_bytes, &G.inst_bytes_committed, G.inst_bytes_used + (uint64_t)n, INSTANCE_BYTES)))
+		full = 1;
+	if (!full) {
+		memcpy (G.inst_bytes + G.inst_bytes_used, desc, (size_t)n);
+		G.insts [k].offset = (uint32_t)G.inst_bytes_used;
+		G.insts [k].len = (uint32_t)n;
+		G.inst_bytes_used += (uint64_t)n;
+		G.inst_slots [s] = k + 1;
+		MemoryBarrier ();
+		G.ninsts = k + 1;
+	}
+	ReleaseSRWLockExclusive (&G.lock);
+	if (full)
+		skip (SKIP_GI_FULL, mono_method_get_token (method));
+}
+
 static void
 jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
 {
@@ -303,6 +456,8 @@ jit_done (MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
 		ReleaseSRWLockExclusive (&G.lock);
 		skip (SKIP_FULL, token);
 	}
+	if (G.api.image_index)
+		record_instance (method);
 }
 
 static void
@@ -337,6 +492,28 @@ out_entry (uint32_t offset)
 	out (&offset, 4);
 }
 
+static uint64_t
+image_id_of (uint32_t image)
+{
+	return G.images [image].id;
+}
+
+/* kind 8 version 2 records of the instances from..to (descriptions below ninsts never change) */
+static void
+write_instances (uint32_t from, uint32_t to)
+{
+	gi_writer_reset (&G.writer);
+	for (uint32_t i = from; i < to; ++i) {
+		const uint8_t *d = G.inst_bytes + G.insts [i].offset;
+		if (gi_writer_add (&G.writer, d, G.insts [i].len))
+			continue;
+		out (G.record, gi_writer_finish (&G.writer, image_id_of, G.record));
+		gi_writer_reset (&G.writer);
+		gi_writer_add (&G.writer, d, G.insts [i].len);
+	}
+	out (G.record, gi_writer_finish (&G.writer, image_id_of, G.record));
+}
+
 /* no runtime calls: appends the tail of the tables filled by jit_done */
 static void
 map_write (void)
@@ -345,9 +522,9 @@ map_write (void)
 	static const uint8_t hdr [8] = { 8, 1, 0, 0, 16, 0, 0, 0 }; /* kind 8 v1, payload 16 */
 	AcquireSRWLockExclusive (&G.write_lock);
 	AcquireSRWLockShared (&G.lock);
-	uint32_t n = G.nentries, nimages = G.nimages;
+	uint32_t n = G.nentries, nimages = G.nimages, ninsts = G.ninsts;
 	ReleaseSRWLockShared (&G.lock);
-	if (G.failed || (n == G.written_entries && nimages == G.written_images)) {
+	if (G.failed || (n == G.written_entries && nimages == G.written_images && ninsts == G.written_insts)) {
 		ReleaseSRWLockExclusive (&G.write_lock);
 		return;
 	}
@@ -381,11 +558,14 @@ map_write (void)
 		out (&e.token, 4);
 		out (&score, 4);
 	}
+	/* the images an instance names were added before it */
+	write_instances (G.written_insts, ninsts);
 	flush_out ();
 	if (G.failed)
 		note ("could not write ", G.name, 0);
 	G.written_entries = n;
 	G.written_images = nimages;
+	G.written_insts = ninsts;
 	ReleaseSRWLockExclusive (&G.write_lock);
 }
 
@@ -417,6 +597,50 @@ runtime_initialized (MonoProfiler *prof)
 {
 	if (!CreateThread (NULL, 64 << 10, writer_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))
 		note ("could not start the writer thread", "", 0);
+}
+
+#define LOOKUP(field, name) (*(FARPROC *)&api.field = GetProcAddress (mono, name))
+
+/* the functions generic instance records need, looked up in the runtime (Unity's are not in every runtime);
+ * G.api.image_index stays NULL, and nothing is recorded, when one is missing */
+static void
+setup_instances (void)
+{
+	GiApi api = { 0 };
+	HMODULE mono = NULL;
+	if (!GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCSTR)(void *)mono_method_get_token, &mono)) {
+		note ("generic instances off: ", "runtime module not found", 0);
+		return;
+	}
+	api.method_get_class = (void *(*) (void *))(void *)mono_method_get_class;
+	api.method_get_token = (uint32_t (*) (void *))(void *)mono_method_get_token;
+	api.class_get_image = (void *(*) (void *))(void *)mono_class_get_image;
+	LOOKUP (method_get_context, "mono_method_get_context");
+	LOOKUP (class_get_context, "mono_class_get_context");
+	LOOKUP (class_get_type_token, "mono_class_get_type_token");
+	LOOKUP (class_get_type, "mono_class_get_type");
+	LOOKUP (type_get_type, "mono_type_get_type");
+	LOOKUP (class_from_mono_type, "mono_class_from_mono_type");
+	LOOKUP (class_get_element_class, "mono_class_get_element_class");
+	LOOKUP (class_get_rank, "mono_class_get_rank");
+	LOOKUP (type_get_ptr_type, "mono_type_get_ptr_type");
+	LOOKUP (unity_generic_argument_count, "mono_unity_class_get_generic_argument_count");
+	LOOKUP (unity_generic_argument_at, "mono_unity_class_get_generic_argument_at");
+	LOOKUP (unity_generic_type_definition, "mono_unity_class_get_generic_type_definition");
+	api.image_index = gi_image_index;
+	if (!gi_api_complete (&api)) {
+		note ("generic instances off: ", "runtime without the generic class functions", 0);
+		return;
+	}
+	G.inst_slots = VirtualAlloc (NULL, INSTANCE_SLOTS * sizeof (uint32_t), MEM_RESERVE, PAGE_NOACCESS);
+	G.insts = VirtualAlloc (NULL, (SIZE_T)MAX_INSTANCES * sizeof (Instance), MEM_RESERVE, PAGE_NOACCESS);
+	G.inst_bytes = VirtualAlloc (NULL, INSTANCE_BYTES, MEM_RESERVE, PAGE_NOACCESS);
+	if (!G.inst_slots || !G.insts || !G.inst_bytes) {
+		note ("generic instances off: ", "could not reserve memory", 0);
+		return;
+	}
+	G.api = api;
 }
 
 __declspec(dllexport) void mono_profiler_init_gnmethods (const char *desc);
@@ -495,6 +719,7 @@ mono_profiler_init_gnmethods (const char *desc)
 		return;
 	}
 	note ("capturing compiled managed methods to ", G.name, 0);
+	setup_instances ();
 
 	MonoProfilerHandle h = mono_profiler_create ((MonoProfiler *)&G);
 	mono_profiler_set_runtime_initialized_callback (h, runtime_initialized);
