@@ -1,5 +1,6 @@
 /*
- * mono-profiler-gnmethods.dll: Mono profiler (Windows x64) that lists the managed methods the runtime
+ * mono-profiler-gnmethods.dll: Mono profiler (Windows x64 for Unity's runtime; x86 for Wine Mono's, 32-bit .NET
+ * Framework games: build.sh) that lists the managed methods the runtime
  * JIT-compiled and writes them to a local file.
  *   MONO_PROFILE=gnmethods:<output dir>[,interval=SEC]
  * Output: <output dir>/<exe>.<FILETIME>.gnm, one record per assembly and one record (assembly id,
@@ -11,7 +12,8 @@
  * runtime-shutdown write use only this file's own tables and append what is new since the last write.
  * No C runtime: KERNEL32 and the Mono embedding API only. Tables live in reserved regions, committed as
  * they grow; nothing is freed or moved.
- * Type arguments: class arguments through exported functions (Unity's mono_unity_class_get_generic_*); method
+ * Type arguments: class arguments through exported functions (Unity's mono_unity_class_get_generic_*; upstream Mono:
+ * the class's generic context, see up_type_definition); method
  * arguments have no exported accessor and are read from the method's generic context (ginst.h), only on a
  * Mono 5 or 6 runtime and only while that structure agrees with the exported functions on every compiled method
  * of a generic class (one disagreement turns kind 8 version 2 off for the session). The functions beyond the
@@ -44,7 +46,11 @@ MONO_API_IMPORT int mono_image_is_dynamic (MonoImage *image);
 #define MAX_IMAGES 2048
 #define MAX_PATH_BYTES 1024              /* longer paths: the image is skipped */
 #define PATHS_BYTES ((SIZE_T)MAX_IMAGES * MAX_PATH_BYTES)
+#ifdef _WIN64
 #define MAX_ENTRIES (32u << 20)          /* 256 MB reserved, committed in COMMIT_STEP pieces */
+#else
+#define MAX_ENTRIES (4u << 20)           /* 32-bit process: 32 MB of its address space */
+#endif
 #define COMMIT_STEP (64u << 10)
 #define OUT_BUF 65536
 #define MAX_INSTANCES (1u << 17)         /* distinct generic instances per session */
@@ -562,6 +568,54 @@ class_is_gtd (void *klass)
 	return generic_param_row (mono_class_get_image (klass), token, &owner) != 0;
 }
 
+/*
+ * Upstream Mono (Wine Mono) has no mono_unity_class_get_generic_*: the class arguments come from the class's generic
+ * context (exported mono_class_get_context: &MonoGenericClass.context, or NULL for a class that is not an instance)
+ * and the definition from the MonoGenericClass that holds it (class-internals.h: container_class, then context),
+ * checked against the class's own type (a GENERICINST whose data is that MonoGenericClass) and its token. Called only
+ * after known_runtime (Mono 5 or 6) and the layout check.
+ */
+static GiGenericContext *(*up_class_context) (void *klass);
+static void *(*up_class_type) (void *klass);
+static int (*up_type_type) (void *type);
+static void *(*up_class_from_type) (void *type);
+
+static GiGenericInst *
+up_class_inst (void *klass)
+{
+	GiGenericContext *ctx = up_class_context (klass);
+	GiGenericInst *inst = ctx ? ctx->class_inst : NULL;
+	return inst && (inst->bits & 0x3fffff) && (inst->bits & 0x3fffff) <= GI_MAX_ARGS ? inst : NULL;
+}
+
+static uint32_t
+up_argument_count (void *klass)
+{
+	GiGenericInst *inst = up_class_inst (klass);
+	return inst ? inst->bits & 0x3fffff : 0;
+}
+
+static void *
+up_argument_at (void *klass, uint32_t index)
+{
+	GiGenericInst *inst = up_class_inst (klass);
+	return inst && index < (inst->bits & 0x3fffff) && inst->type_argv [index] ? up_class_from_type (inst->type_argv [index]) : NULL;
+}
+
+static void *
+up_type_definition (void *klass)
+{
+	GiGenericContext *ctx = up_class_context (klass);
+	if (!ctx)
+		return NULL;
+	void **gclass = (void **)ctx - 1;
+	void *type = up_class_type (klass);
+	if (!type || up_type_type (type) != GI_GENERICINST || *(void **)type != (void *)gclass)
+		return NULL;
+	void *def = gclass [0];
+	return def && gtd_type_token (def) == gtd_type_token (klass) ? def : NULL;
+}
+
 /* the functions generic instance records need, looked up in the runtime (Unity's are not in every runtime);
  * G.api.image_index stays NULL, and nothing is recorded, when one is missing */
 static void
@@ -593,6 +647,17 @@ setup_instances (void)
 	gtd_type_token = api.class_get_type_token;
 	if (generic_param_row && gtd_type_token)
 		api.class_is_generic = class_is_gtd;   /* optional: without it, recorded as before */
+	if (!api.unity_generic_argument_count && !api.unity_generic_argument_at && !api.unity_generic_type_definition &&
+		api.class_get_context && api.class_get_type && api.type_get_type && api.class_from_mono_type && gtd_type_token) {
+		up_class_context = api.class_get_context;
+		up_class_type = api.class_get_type;
+		up_type_type = api.type_get_type;
+		up_class_from_type = api.class_from_mono_type;
+		api.unity_generic_argument_count = up_argument_count;
+		api.unity_generic_argument_at = up_argument_at;
+		api.unity_generic_type_definition = up_type_definition;
+		note ("generic instances: ", "class arguments from the generic context (upstream Mono)", 0);
+	}
 	api.image_index = gi_image_index;
 	api.runtime_known = known_runtime;
 	if (!gi_api_complete (&api)) {
