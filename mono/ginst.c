@@ -70,6 +70,17 @@ put_v (Out *o, uint32_t v)
 	return 1;
 }
 
+static int describe_class (const GiApi *api, void *klass, int depth, int top, Out *o);
+
+/* a type argument (or element type): a generic type definition there is an open instance (ginst.h class_is_generic) */
+static int
+describe_arg (const GiApi *api, void *klass, int depth, int top, Out *o)
+{
+	if (klass && api->class_is_generic && api->class_is_generic (klass))
+		return GI_SKIP_TYPE;
+	return describe_class (api, klass, depth, top, o);
+}
+
 /* a type by its class; top: argument position of a top-level argument (shared code's type parameters), or -1 */
 static int
 describe_class (const GiApi *api, void *klass, int depth, int top, Out *o)
@@ -109,7 +120,7 @@ describe_class (const GiApi *api, void *klass, int depth, int top, Out *o)
 		if (!put_v (o, argc))
 			return GI_SKIP_SIZE;
 		for (uint32_t i = 0; i < argc; ++i)
-			if ((r = describe_class (api, api->unity_generic_argument_at (klass, i), depth + 1, -1, o)) < 0)
+			if ((r = describe_arg (api, api->unity_generic_argument_at (klass, i), depth + 1, -1, o)) < 0)
 				return r;
 		return 1;
 	}
@@ -120,7 +131,7 @@ describe_class (const GiApi *api, void *klass, int depth, int top, Out *o)
 			return GI_SKIP_TYPE;
 		if (!put_byte (o, (uint8_t)kind))
 			return GI_SKIP_SIZE;
-		if ((r = describe_class (api, api->class_get_element_class (klass), depth + 1, -1, o)) < 0)
+		if ((r = describe_arg (api, api->class_get_element_class (klass), depth + 1, -1, o)) < 0)
 			return r;
 		return kind == GI_SZARRAY || put_v (o, (uint32_t)rank) ? 1 : GI_SKIP_SIZE;
 	}
@@ -128,7 +139,7 @@ describe_class (const GiApi *api, void *klass, int depth, int top, Out *o)
 		void *pointee = api->type_get_ptr_type (type);
 		if (!pointee || !put_byte (o, GI_PTR))
 			return pointee ? GI_SKIP_SIZE : GI_SKIP_TYPE;
-		return describe_class (api, api->class_from_mono_type (pointee), depth + 1, -1, o);
+		return describe_arg (api, api->class_from_mono_type (pointee), depth + 1, -1, o);
 	}
 	case GI_VAR:
 	case GI_MVAR:
@@ -171,7 +182,7 @@ gi_describe (const GiApi *api, void *method, int method_args_ok, uint8_t *out, i
 		return GI_SKIP_SIZE;
 	int r;
 	for (uint32_t i = 0; i < cargc; ++i)
-		if ((r = describe_class (api, api->unity_generic_argument_at (klass, i), 0, (int)i, &o)) < 0)
+		if ((r = describe_arg (api, api->unity_generic_argument_at (klass, i), 0, (int)i, &o)) < 0)
 			return r;
 	if (!put_v (&o, margc))
 		return GI_SKIP_SIZE;
@@ -179,7 +190,7 @@ gi_describe (const GiApi *api, void *method, int method_args_ok, uint8_t *out, i
 		void *t = minst->type_argv [i];
 		if (!t)
 			return GI_SKIP_TYPE;
-		if ((r = describe_class (api, api->class_from_mono_type (t), 0, (int)i, &o)) < 0)
+		if ((r = describe_arg (api, api->class_from_mono_type (t), 0, (int)i, &o)) < 0)
 			return r;
 	}
 	return o.n;

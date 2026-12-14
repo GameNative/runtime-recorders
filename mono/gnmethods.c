@@ -549,6 +549,19 @@ runtime_initialized (MonoProfiler *prof)
 
 #define LOOKUP(field, name) (*(FARPROC *)&api.field = GetProcAddress (mono, name))
 
+/* a generic type definition: a TypeDef that owns GenericParam rows (metadata only; exported by Unity's and upstream
+ * runtimes alike, unlike mono_class_is_generic) */
+static uint32_t (*generic_param_row) (void *image, uint32_t token, uint32_t *owner);
+static uint32_t (*gtd_type_token) (void *klass);
+static int
+class_is_gtd (void *klass)
+{
+	uint32_t token = gtd_type_token (klass), owner = 0;
+	if ((token >> 24) != 0x02 || !(token & 0xffffff))
+		return 0;
+	return generic_param_row (mono_class_get_image (klass), token, &owner) != 0;
+}
+
 /* the functions generic instance records need, looked up in the runtime (Unity's are not in every runtime);
  * G.api.image_index stays NULL, and nothing is recorded, when one is missing */
 static void
@@ -576,6 +589,10 @@ setup_instances (void)
 	LOOKUP (unity_generic_argument_count, "mono_unity_class_get_generic_argument_count");
 	LOOKUP (unity_generic_argument_at, "mono_unity_class_get_generic_argument_at");
 	LOOKUP (unity_generic_type_definition, "mono_unity_class_get_generic_type_definition");
+	*(FARPROC *)&generic_param_row = GetProcAddress (mono, "mono_metadata_get_generic_param_row");
+	gtd_type_token = api.class_get_type_token;
+	if (generic_param_row && gtd_type_token)
+		api.class_is_generic = class_is_gtd;   /* optional: without it, recorded as before */
 	api.image_index = gi_image_index;
 	api.runtime_known = known_runtime;
 	if (!gi_api_complete (&api)) {
