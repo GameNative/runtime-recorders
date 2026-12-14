@@ -51,11 +51,13 @@ static void *u_at (void *k, uint32_t i) { return i < ((MClass *)k)->argc ? ((MCl
 static void *u_def (void *k) { return ((MClass *)k)->def; }
 static int img_index (void *image) { return (int)(intptr_t)image - 1; }
 static int runtime_known (void) { return 1; }
+static MClass *gtd_mark;
+static int c_is_gtd (void *k) { return k == (void *)gtd_mark; }
 static void nop (void) {}
 
 static const GiApi api = {
 	m_class, m_token, m_context, c_context, c_image, c_token, c_type, t_type, t_class, c_elem, c_rank, t_ptr,
-	u_count, u_at, u_def, img_index, runtime_known
+	u_count, u_at, u_def, img_index, runtime_known, c_is_gtd
 };
 
 static GiSet *
@@ -256,6 +258,18 @@ main (void)
 	MMethod m5;
 	mk_method (&m5, &list_list_t, 0x06000101, 0, NULL);
 	CHECK (gi_describe (&api, &m5, 1, d [4], GI_MAX_DESC) == GI_SKIP_TYPE);
+
+	/* the runtime's form of that open type: the argument's class is the definition itself (List<List`1>, Silksong
+	 * 2026-12-14: written as a plain named type, the compiler crashed on it); not recorded */
+	MClass list_gtd, *a5 [] = { &list };
+	mk_ginst (&list_gtd, &list, 1, a5);
+	MMethod m6;
+	mk_method (&m6, &list_gtd, 0x06000101, 0, NULL);
+	gtd_mark = &list;
+	CHECK (gi_describe (&api, &m6, 1, d [4], GI_MAX_DESC) == GI_SKIP_TYPE);
+	/* the definition of an instance is still described (List`1 in List<int[]>) */
+	CHECK (gi_describe (&api, &m4, 1, d [4], GI_MAX_DESC) == n [3] && !memcmp (d [4], d [3], n [3]));
+	gtd_mark = NULL;
 
 	/* a context whose instantiation does not match the exported functions turns the method arguments off */
 	MMethod bad = m1;

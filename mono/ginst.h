@@ -73,6 +73,11 @@ typedef struct {
 	int (*image_index) (void *image);
 	/* 1 when the runtime has the structure layout of ginst.h (asked once per generic instance until it says) */
 	int (*runtime_known) (void);
+	/* optional (NULL: not checked): 1 for a generic type definition (gnmethods.c: mono_metadata_get_generic_param_row).
+	 * An open instance over a definition's own parameters (List<T> inside List<T>'s code) is, in the runtime, a
+	 * GENERICINST whose class is the definition itself (metadata.c: canonical instance, cached_class = container):
+	 * as an argument it must be skipped like a type parameter, not described as the plain named type. */
+	int (*class_is_generic) (void *klass);
 } GiApi;
 
 enum { GI_NOT_GENERIC = 0, GI_SKIP_TYPE = -1, GI_SKIP_LAYOUT = -2, GI_SKIP_SIZE = -3, GI_SKIP_IMAGE = -4,
