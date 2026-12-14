@@ -25,6 +25,9 @@ jobs:
           $readobj --coff-imports dist/gn-clr-recorder.dll | grep 'Name: ' | grep -v KERNEL32 && exit 1
           $readobj --coff-exports dist/gn-clr-recorder.dll | grep -q 'Name: DllGetClassObject'
           $readobj --coff-exports dist/mono-profiler-gnmethods.dll | grep -q 'Name: mono_profiler_init_gnmethods'
+          $readobj --coff-exports dist/mono-profiler-gnmethods-x86.dll | grep -q 'Name: mono_profiler_init_gnmethods'
+          $readobj --coff-imports dist/mono-profiler-gnmethods-x86.dll | grep -q 'Name: libmono-2.0-x86.dll'
+          $readobj --file-headers dist/mono-profiler-gnmethods-x86.dll | grep -q 'IMAGE_FILE_MACHINE_I386'
           true
       - uses: actions/upload-artifact@v4
         with:
@@ -38,4 +41,5 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "" \
             dist/gn-clr-recorder.dll dist/gn-clr-recorder.dll.sha256 \
-            dist/mono-profiler-gnmethods.dll dist/mono-profiler-gnmethods.dll.sha256
+            dist/mono-profiler-gnmethods.dll dist/mono-profiler-gnmethods.dll.sha256 \
+            dist/mono-profiler-gnmethods-x86.dll dist/mono-profiler-gnmethods-x86.dll.sha256
